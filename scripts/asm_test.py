@@ -12,7 +12,8 @@ import os, random, re, struct, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HIP_CC = os.path.abspath(os.environ.get("HIP_CC", ROOT + "/build/hip-cc"))
-ENV = {**os.environ, "HSA_COREDUMP_PATTERN": "/dev/null"}
+# as keeps its messages in the locale, and the patterns below match its English ones.
+ENV = {**os.environ, "HSA_COREDUMP_PATTERN": "/dev/null", "LC_ALL": "C"}
 TMP = tempfile.mkdtemp(prefix="asmtest")
 fails = 0
 
