@@ -5,7 +5,10 @@ GPU_ARCH ?= $(shell $(ROCM_PATH)/bin/rocm_agent_enumerator 2>/dev/null | grep -v
 # ROCm 10.2 miscompiles loads of struct fields that sit next to byte fields when
 # loop strength reduction runs: see scripts/check_smem.py, which guards the build.
 MISCOMPILE_FIX ?= -Xoffload-linker -mllvm=-disable-lsr
-FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-value $(MISCOMPILE_FIX)
+# ROCm's clang adds its include directory with -idirafter, so a distribution's
+# /usr/include/hip (e.g. libamdhip64-dev) would win over $(ROCM_PATH)/include.
+# Put the headers of the selected ROCm install first.
+FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-value -isystem $(ROCM_PATH)/include $(MISCOMPILE_FIX)
 
 LINKER_OBJS := build/gpu_linker.o build/gpu_linker_prims.o
 OBJS := build/frontend.o build/backend.o build/backend_parse_c99.o build/backend_parse_kernel.o build/main.o $(LINKER_OBJS)

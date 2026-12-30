@@ -27,7 +27,7 @@ HIPcc optimizes far less than `-O2`, so the programs it produces run slower than
 
 ## Install
 
-You need Linux on x86-64, an RDNA or newer AMD GPU, and ROCm with HIP. Only the RX 6700 XT (`gfx1031`) has been tested. On Arch:
+You need Linux on x86-64, an RDNA or newer AMD GPU, and ROCm with HIP. The RX 6700 XT (`gfx1031`) and the RX 5500 XT (`gfx1012`, RDNA 1) have been tested. On Arch:
 
 ```bash
 sudo pacman -S hip-runtime-amd rocm-device-libs rocminfo hipcub
