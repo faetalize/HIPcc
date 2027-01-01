@@ -1239,6 +1239,8 @@ __device__ inline void lower_x86_warp(
     if (fj.func_flags & 512u) return; // FJ_ICF_DUP: receives code/reloc from canonical in k_icf_scatter_code!
     if (((fj.func_flags & 16u) && !(fj.func_flags & 1024u)) || (fj.func_flags & 64u)) {
         if (lane == 0u) { fj.code_len = 0; fj.reloc_count = 0; }
+        // Avoid an EXEC restoration miscompile in clang-22 for gfx1103.
+        __syncwarp();
         return;
     }
     const IrFuncMeta fm = d_meta[jid];
