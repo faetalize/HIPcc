@@ -23,8 +23,14 @@ all: build/hip-cc build/hip-cc-client build/hip-ld
 build:
 	mkdir -p build
 
+# clang 22 (ROCm 7.2) miscompiles HIPcc. At -O1, some values are saved to the stack in only one branch and read back after it,
+# so programs are compiled wrongly (#39). At -O2, the GPU hung. ALLOW_CLANG_22=1 builds with it anyway.
+CHECK_CLANG = @[ -n "$(ALLOW_CLANG_22)" ] || ! $(HIPCC) --version | grep -q 'clang version 22\.' || \
+	{ echo "clang 22 (ROCm 7.2) miscompiles HIPcc. Please update ROCm: 10.2 works."; exit 1; }
+
 # -MMD writes the headers of each file to build/*.d, which are read below.
 build/%.o: src/%.hip | build
+	$(CHECK_CLANG)
 	$(HIPCC) $(FLAGS) $(STREAMS) -MMD -MP -c $< -o $@
 
 build/hip-cc: $(OBJS)
