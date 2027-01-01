@@ -6704,6 +6704,9 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                 ws.gs_fidx++;
                 if (!cur.match(TK_COMMA)) cur.pos = ws.gs_end_rb;
             }
+            // Lane 0 works alone here and where the loop starts again. Without this, clang 22 sends the other lanes straight on to
+            // read ws.cmd, before lane 0 has written it.
+            __syncwarp();
         }
         if (lane == 0 && out_mode_fb) *out_mode_fb = (8u << 8) | (ws.gs_pure_lit ? 0u : 1u);
         __syncwarp();
