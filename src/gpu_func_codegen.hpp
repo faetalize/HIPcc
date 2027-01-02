@@ -2634,9 +2634,9 @@ struct FuncCompilerT {
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
     __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
-        if (direct_sym >= 0 && env->syms[direct_sym].is_weak == SYM_NEVER_CALLED && !env->syms[direct_sym].is_defined) {
+        if (direct_sym >= 0 && env->syms[direct_sym].is_weak >= SYM_NEVER_CALLED && !env->syms[direct_sym].is_defined) {
             cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-            a.ud2();
+            if (env->syms[direct_sym].is_weak == SYM_NEVER_CALLED) a.ud2();
             const TypeRec& ft = env->types[fn_tid];
             return {ft.kind == TY_FUNC && !ty_is_agg(env->types[ft.base]) ? ft.base : (uint32_t)TID_I32, false, 0, 0};
         }
@@ -6217,6 +6217,7 @@ struct FuncCompilerT {
             sr.kind = (env->types[decl_tid].kind == TY_FUNC) ? SYM_FUNC : SYM_VAR;
             sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
             sr.is_tls = (dflags & SF_THREAD) ? 1 : 0;
+            if (sr.kind == SYM_FUNC) { sr.is_weak = (dflags & SF_ERROR) ? SYM_ASSERTION : weak_mark(dflags); sr.marks = sym_marks(dflags); }
             tu_add_sym(*env, env->sym_hash, sr);
             sid = tu_find_sym(*env, cur.ts->d_src, env->sym_hash, nh, cur.ts->d_src + no, nl);
         }

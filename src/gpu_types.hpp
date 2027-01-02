@@ -180,6 +180,9 @@ struct CustomDataItem {
 // A function with __attribute__((error("..."))). No program defines it: a call is a mistake that the optimizer
 // has to prove impossible. HIPcc can't always do that, so a call that is left becomes a trap.
 static constexpr uint8_t SYM_NEVER_CALLED = 2;
+// The same, but declared inside a block, as Linux's compiletime_assert() does. A call that is left is skipped: it can depend on
+// __builtin_constant_p, which is 0 if only gcc finds out that the value is constant, and a trap would then stop a correct program.
+static constexpr uint8_t SYM_ASSERTION = 3;
 // SymRec::marks. SM_IDLE: the function only returns, so calls to it can go. SM_USED: __attribute__((used)).
 // SM_PLAIN_POINTER: a variable declared as `*name`, so the pointer itself is not volatile.
 // SM_CONST_PARAM: an asm needs the value of a parameter as a constant, here or in a function that it is passed on to.
@@ -196,7 +199,7 @@ struct SymRec {
     uint8_t  section;       // SymSection (0..4 standard, >=5 custom)
     uint8_t  is_defined;
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
-    uint8_t  is_weak;       // 1: __attribute__((weak)), or SYM_NEVER_CALLED
+    uint8_t  is_weak;       // 1: __attribute__((weak)), SYM_NEVER_CALLED or SYM_ASSERTION
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     uint8_t  declared_static; // a declaration said `static`; GNU `extern inline` is LINK_STATIC without it
