@@ -69,7 +69,7 @@
         if (!hit) return false;
         const uint64_t h = fnv1a_hash(nm, nl);
         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
-        if (sid < 0 || env->syms[sid].kind != SYM_FUNC) sid = find_or_add_extern_func(nm, nl, sig_type(hit->sig[0], variant));
+        if (sid < 0 || env->syms[sid].kind != SYM_FUNC || is_gnu_inline(env->syms[sid])) sid = find_or_add_extern_func(nm, nl, sig_type(hit->sig[0], variant));
         if (sid < 0) return true; // the table is full, and the batch is compiled again
         // The arguments convert to the known parameters, whether or not the file declares the function.
         uint32_t np = 0;

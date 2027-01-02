@@ -217,6 +217,9 @@ struct SymRec {
     uint32_t code_len;      // of a function, set when the object is laid out
 };
 
+// A function defined as `extern inline` with GNU's meaning: the program has another one of this name
+__device__ __forceinline__ bool is_gnu_inline(const SymRec& s) { return s.kind == SYM_FUNC && s.is_defined && s.linkage == LINK_STATIC && !s.declared_static; }
+
 static constexpr uint32_t VALUE_IN_DATA = UINT32_MAX; // SymRec::body_end of a variable: env.data has its final value already
 
 // ============================================================

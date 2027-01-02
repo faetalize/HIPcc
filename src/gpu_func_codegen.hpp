@@ -1887,11 +1887,29 @@ struct FuncCompilerT {
         }
     }
 
+    // __builtin_memcpy() in a file with a GNU `extern inline` memcpy() is the library's, not that one: Linux checks the size in
+    // its memcpy() and then calls the real one this way. It gets a symbol `__builtin_memcpy` that is `memcpy` in the object.
+    __device__ __noinline__ int32_t find_or_add_real_func(int32_t inline_sid, const char* cname, uint32_t clen) {
+        char name[48] = {'_', '_', 'b', 'u', 'i', 'l', 't', 'i', 'n', '_'};
+        const uint32_t len = 10u + clen;
+        if (len >= sizeof(name)) return inline_sid;
+        for (uint32_t i = 0; i < clen; i++) name[10u + i] = cname[i];
+        const uint64_t h = fnv1a_hash(name, len);
+        const int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, name, len);
+        if (sid >= 0) return sid;
+        const uint32_t soff = atomicAdd(&env->synth_used, len + 1u);
+        if (soff + len < env->synth_cap) for (uint32_t i = 0; i <= len; i++) env->synth_names[soff + i] = name[i];
+        SymRec sr{};
+        sr.name_hash = h; sr.name_off = soff | 0x80000000u; sr.name_len = len;
+        sr.asm_name_off = (soff + 10u) | 0x80000000u; sr.asm_name_len = clen;
+        sr.type_id = env->syms[inline_sid].type_id; sr.kind = SYM_FUNC; sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
+        return tu_add_sym(*env, env->sym_hash, sr);
+    }
     // Find or synthesize an extern function symbol by C-string name (for __builtin_memcpy etc.)
     __device__ __noinline__ int32_t find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t) {
         uint64_t h = fnv1a_hash(cname, clen);
         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cname, clen);
-        if (sid >= 0) return sid;
+        if (sid >= 0) return is_gnu_inline(env->syms[sid]) ? find_or_add_real_func(sid, cname, clen) : sid;
         uint32_t soff = atomicAdd(&env->synth_used, clen + 1);
         if (soff + clen < env->synth_cap) {
             for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
