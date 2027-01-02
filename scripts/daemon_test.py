@@ -71,6 +71,23 @@ def main():
                 check(f"more options than it keeps, {v}", v, v, False)
             check("the first options again", 1, 1, False)
             check("the last options again", 9, 9, True)
+
+            # Commands that come at once are merged, and the headers of the last one are kept: the macros of each level have to stay apart
+            write("level.h", "enum { LEVEL = 100\n#ifdef __OPTIMIZE__\n+ 1\n#endif\n#ifdef __OPTIMIZE_SIZE__\n+ 2\n#endif\n#ifdef __NO_INLINE__\n+ 4\n#endif\n};\n")
+            write("level.c", '#include "level.h"\nint main(void) { return LEVEL; }\n')
+            levels = [("-O1", "-D__KERNEL__", 101), ("-Os", "-D__KERNEL__", 103), ("-O1", "-DUSER", 104), ("-Os", "-DUSER", 104), ("-O0", "-D__KERNEL__", 104), ("-O2", "-D__KERNEL__", 101)]
+            for what, runs in (("at once", [levels * 4]), ("one by one", [[x] for x in levels * 2])):
+                for run in runs:
+                    ps = [subprocess.Popen([CLIENT, level, define, "-c", "level.c", "-o", f"{out}/l{i}.o"], cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for i, (level, define, _) in enumerate(run)]
+                    for i, (p, (level, define, want)) in enumerate(zip(ps, run)):
+                        p.wait(timeout=60)
+                        link = subprocess.run(["gcc", "-no-pie", f"l{i}.o", "-o", f"l{i}"], cwd=out, capture_output=True, text=True)
+                        got = subprocess.run([f"./l{i}"], cwd=out).returncode if link.returncode == 0 else "no program"
+                        if got != want:
+                            bad.append(f"{level} {define}, {what}: {got} instead of {want}")
+                        for f in (f"l{i}.o", f"l{i}"):
+                            if os.path.exists(f"{out}/{f}"):
+                                os.unlink(f"{out}/{f}")
         finally:
             subprocess.run([CLIENT, "--daemon-stop"], env=env, capture_output=True)
             daemon.wait(timeout=20)

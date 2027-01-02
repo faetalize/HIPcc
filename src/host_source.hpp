@@ -21,11 +21,13 @@ struct LangOpts {
     bool short_wchar   = false;  // wchar_t is unsigned short
     bool m32           = false;  // -m32 or -m16, which only assembly can be compiled with
     bool assembler     = false;  // assembly: $ is not a part of names
+    bool optimize      = false;  // __OPTIMIZE__, see init()
+    bool small         = false;  // -Os or -Oz
     int  pic           = 2;      // __PIC__ and
     int  pie           = 2;      // __PIE__: 0 (not defined), 1 or 2
     bool operator==(const LangOpts& o) const {
         return version == o.version && strict == o.strict && freestanding == o.freestanding && trigraphs == o.trigraphs &&
-               unsigned_char == o.unsigned_char && short_wchar == o.short_wchar && m32 == o.m32 && assembler == o.assembler && pic == o.pic && pie == o.pie;
+               unsigned_char == o.unsigned_char && short_wchar == o.short_wchar && m32 == o.m32 && assembler == o.assembler && optimize == o.optimize && small == o.small && pic == o.pic && pie == o.pie;
     }
 };
 
@@ -309,7 +311,7 @@ struct Predefines {
             "__HIP_CC__ 1\n__VERSION__ \"13.3.0\"\n__GNUC__ 13\n__GNUC_MINOR__ 3\n__GNUC_PATCHLEVEL__ 0\n"
             "__linux__ 1\n__linux 1\n__gnu_linux__ 1\n__unix__ 1\n__unix 1\n__ELF__ 1\n"
             "__MMX__ 1\n__SSE__ 1\n__SSE2__ 1\n__SSE_MATH__ 1\n__SSE2_MATH__ 1\n__FXSR__ 1\n"
-            "__NO_INLINE__ 1\n__GCC_ASM_FLAG_OUTPUTS__ 1\n__GCC_HAVE_DWARF2_CFI_ASM 1\n__PRAGMA_REDEFINE_EXTNAME 1\n"
+            "__GCC_ASM_FLAG_OUTPUTS__ 1\n__GCC_HAVE_DWARF2_CFI_ASM 1\n__PRAGMA_REDEFINE_EXTNAME 1\n"
             "__REGISTER_PREFIX__ \n__USER_LABEL_PREFIX__ \n__GXX_ABI_VERSION 1018\n__FINITE_MATH_ONLY__ 0\n__GCC_IEC_559 2\n"
             "__GNUC_EXECUTION_CHARSET_NAME \"UTF-8\"\n__GNUC_WIDE_EXECUTION_CHARSET_NAME \"UTF-32LE\"\n"
             "__ORDER_LITTLE_ENDIAN__ 1234\n__ORDER_BIG_ENDIAN__ 4321\n__ORDER_PDP_ENDIAN__ 3412\n"
@@ -381,6 +383,10 @@ struct Predefines {
                               : "__WCHAR_TYPE__ int\n__SIZEOF_WCHAR_T__ 4\n__WCHAR_WIDTH__ 32\n__WCHAR_MAX__ 0x7fffffff\n__WCHAR_MIN__ (-__WCHAR_MAX__ - 1)\n");
         if (o.pic) for (const char* m : {"__pic__", "__PIC__"}) add(std::string(m) + " " + std::to_string(o.pic));
         if (o.pie) for (const char* m : {"__pie__", "__PIE__"}) add(std::string(m) + " " + std::to_string(o.pie));
+        // Linux checks conditions and sizes with calls that an optimizer removes, if this is defined. Only kernel code gets it: with
+        // _FORTIFY_SOURCE, glibc's headers would use __builtin_va_arg_pack, which is not supported.
+        add(o.optimize ? "__OPTIMIZE__ 1" : "__NO_INLINE__ 1");
+        if (o.optimize && o.small) add("__OPTIMIZE_SIZE__ 1");
         add(kernel ? "__code_model_kernel__ 1" : "__code_model_small__ 1");
         if (o.version >= 202311)
             add_all("bool _Bool\ntrue 1\nfalse 0\nstatic_assert _Static_assert\nalignas _Alignas\nalignof _Alignof\n"

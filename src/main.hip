@@ -177,6 +177,11 @@ static bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+static std::string macro_name(const std::string& define) { return define.substr(0, Predefines::name_len(define)); }
+static bool defines_kernel(const CliOpts& o) {
+    return std::any_of(o.defines.begin(), o.defines.end(), [](const std::string& d) { return macro_name(d) == "__KERNEL__"; });
+}
+
 // Returns false for an unknown standard.
 static bool parse_std(const std::string& v, LangOpts& l) {
     static const struct { const char* name; long version; } known[] = {
@@ -268,6 +273,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt, bool print_warni
             if (!number && !level.empty() && level != "g" && level != "s" && level != "z" && level != "fast") { opt.error = "'" + a + "' is not an optimization level"; return false; }
             const bool none = number && level.find_first_not_of('0') == std::string::npos;
             const bool rewrite = level == "fast" || (number && !none && level != "1");
+            opt.lang.small = level == "s" || level == "z";
             opt.compile_flags = (opt.compile_flags & ~(CF_OPTIMIZE | CF_REWRITE)) | (none ? 0u : rewrite ? CF_OPTIMIZE | CF_REWRITE : (uint32_t)CF_OPTIMIZE);
         }
         else if (a == "-trigraphs") { opt.lang.trigraphs = true; }
@@ -361,6 +367,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt, bool print_warni
     if ((opt.compile_flags & CF_KERNEL_MODEL) && opt.lang.pic) opt.compile_flags |= CF_KERNEL_PIC;
     opt.lang.unsigned_char = (opt.compile_flags & CF_UNSIGNED_CHAR) != 0;
     opt.lang.short_wchar = (opt.compile_flags & CF_SHORT_WCHAR) != 0;
+    opt.lang.optimize = (opt.compile_flags & CF_OPTIMIZE) != 0 && defines_kernel(opt);
     return !opt.inputs.empty() || !opt.asm_inputs.empty() || (!opt.link_args.empty() && !opt.compile_only); // `hip-cc a.o b.o -o prog` only links
 }
 
@@ -766,7 +773,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         env_key.append(cwd); env_key.push_back('\0');
         env_key.append(std::to_string(opt.compile_flags)); env_key.push_back('\0');
         env_key.append(std::to_string(opt.lang.version));
-        for (int v : {(int)opt.lang.strict, (int)opt.lang.freestanding, (int)opt.lang.trigraphs, opt.lang.pic, opt.lang.pie, (int)opt.lang.m32}) env_key.push_back((char)('0' + v));
+        for (int v : {(int)opt.lang.strict, (int)opt.lang.freestanding, (int)opt.lang.trigraphs, opt.lang.pic, opt.lang.pie, (int)opt.lang.m32, (int)opt.lang.small}) env_key.push_back((char)('0' + v));
         env_key.push_back(opt.nostdinc ? '1' : '0');
         for (const auto& m : opt.prefix_maps) { env_key.append(m.first); env_key.push_back('='); env_key.append(m.second); env_key.push_back('\0'); }
         env_key.push_back('\0');
@@ -1764,18 +1771,14 @@ struct DaemonRequest {
     }
 };
 
-static std::string macro_name(const std::string& define) { return define.substr(0, Predefines::name_len(define)); }
-
-static bool is_kernel(const CliOpts& o) {
-    return (o.compile_flags & CF_KERNEL_MODEL) || std::any_of(o.defines.begin(), o.defines.end(), [](const std::string& d) { return macro_name(d) == "__KERNEL__"; });
-}
+static bool is_kernel(const CliOpts& o) { return (o.compile_flags & CF_KERNEL_MODEL) || defines_kernel(o); }
 // The macros that the options define, without those of -D. There are few different sets.
 static const Predefines& predefined(const CliOpts& o) {
     static std::map<std::vector<long>, Predefines> known;
     static std::mutex m;
     std::lock_guard<std::mutex> lk(m);
     const LangOpts& l = o.lang;
-    const auto [it, is_new] = known.try_emplace({l.version, l.strict, l.freestanding, l.trigraphs, l.unsigned_char, l.short_wchar, l.m32, l.assembler, l.pic, l.pie, is_kernel(o)});
+    const auto [it, is_new] = known.try_emplace({l.version, l.strict, l.freestanding, l.trigraphs, l.unsigned_char, l.short_wchar, l.m32, l.assembler, l.optimize, l.small, l.pic, l.pie, is_kernel(o)});
     if (is_new) {
         it->second.init(l, is_kernel(o));
         for (const char* m : {"__DATE__", "__TIME__"}) it->second.undef(m);
@@ -1786,7 +1789,7 @@ static const Predefines& predefined(const CliOpts& o) {
 // What the files of a batch can differ in, besides -I directories and macros: predefined macros, and more -include files than the others
 static std::string unit_kind(const CliOpts& o) {
     std::string k = std::to_string(o.compile_flags);
-    for (int v : {(int)o.lang.freestanding, o.lang.pic, o.lang.pie, (int)is_kernel(o)}) k += ' ' + std::to_string(v);
+    for (int v : {(int)o.lang.freestanding, o.lang.pic, o.lang.pie, (int)o.lang.optimize, (int)o.lang.small, (int)is_kernel(o)}) k += ' ' + std::to_string(v);
     for (const auto& f : o.force_includes) k += '\0' + f;
     return k;
 }

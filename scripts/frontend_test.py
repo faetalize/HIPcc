@@ -142,8 +142,10 @@ same("elifdef", "#define B\n#ifdef A\na\n#elifdef B\nb\n#endif\n#if 0\n#elifndef
 same("undefine", "#if defined __linux__ || defined A || B != 3\nwrong\n#endif\nunix linux B;\n", "-U__linux__", "-DA", "-UA", "-DB=2", "-UB", "-DB=3")
 same("predefined", "__GNUC__ __STDC_VERSION__ __STDC_HOSTED__ __SIZEOF_INT128__ __SIZE_TYPE__ __INT64_TYPE__ __INT_MAX__ __CHAR_BIT__ __DBL_MAX__ __LDBL_MAX__ __BYTE_ORDER__ __ATOMIC_SEQ_CST __USER_LABEL_PREFIX__;\n",
      "-U__GNUC__", "-D__GNUC__=13")
-for i, o in enumerate(["-std=c99", "-std=gnu89", "-std=c11", "-ffreestanding", "-fPIC", "-fPIE", "-fno-pie", "-funsigned-char"]):  # __OPTIMIZE__ stays undefined: headers use it to rely on dead calls being removed
+for i, o in enumerate(["-std=c99", "-std=gnu89", "-std=c11", "-ffreestanding", "-fPIC", "-fPIE", "-fno-pie", "-funsigned-char"]):
     same(f"option_{i}", "".join(f"#ifdef {m}\n{m}=m {m}\n#endif\n" for m in ["__STDC_VERSION__", "__STDC_HOSTED__", "__STRICT_ANSI__", "__PIC__", "__pic__", "__PIE__", "__CHAR_UNSIGNED__", "unix", "linux", "__GNUC_STDC_INLINE__", "__GNUC_GNU_INLINE__"]), o)
+for o in ["", "-O0", "-O", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Og", "-Ofast", "-Os -O0", "-O0 -O2", "-Os -O1"]: # the last one counts. Only kernel code gets these macros, see Predefines::init()
+    same("level_" + (o.replace(" ", "") or "none"), "__OPTIMIZE__ __OPTIMIZE_SIZE__ __NO_INLINE__;\n", "-D__KERNEL__", *o.split())
 
 
 def sh(cmd, cwd, stdin=None):
