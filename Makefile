@@ -14,9 +14,14 @@ PER_THREAD_STREAM := -fgpu-default-stream=per-thread
 # PLATFORM=nvidia builds for NVIDIA with nvcc. It needs CUDA, and of HIP only the headers. Some files take several minutes to compile.
 ifeq ($(PLATFORM),nvidia)
 HIPCC := nvcc
+# 20011 is an error: a function of the CPU, called on the GPU, does nothing there. Without it, the locks of the preprocessor did
+# nothing. 2810 and unused-result are about results of HIP calls that aren't used, as in the AMD build.
+NV_WARNINGS := -Xcudafe --diag_error=20011 -Xcudafe --diag_suppress=2810 -Xcompiler -Wno-unused-result
 GPU_ARCH := sm_$(subst .,,$(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1))
-FLAGS := -O2 -x cu -std=c++17 -Xcompiler -mavx2 -gpu-architecture $(GPU_ARCH) -w -isystem $(ROCM_PATH)/include -D__HIP_PLATFORM_NVIDIA__ --expt-relaxed-constexpr -static-global-template-stub=false
+FLAGS := -O2 -x cu -std=c++17 -Xcompiler -mavx2 --gpu-architecture $(GPU_ARCH) $(NV_WARNINGS) -isystem $(ROCM_PATH)/include -D__HIP_PLATFORM_NVIDIA__ --expt-relaxed-constexpr -static-global-template-stub=false
 PER_THREAD_STREAM := -default-stream per-thread
+# With all optimizations, nvcc did not finish this file in 20 minutes. This takes one.
+build/frontend.o: FLAGS += --Ofast-compile=min
 endif
 
 # Each thread of the compiler has its own stream, so that two batches can run at once: see `overlap` in main.hip.
@@ -26,7 +31,7 @@ $(COMPILER_OBJS): STREAMS := $(PER_THREAD_STREAM)
 LINKER_OBJS := build/gpu_linker.o build/gpu_linker_prims.o
 OBJS := $(COMPILER_OBJS) $(LINKER_OBJS)
 ifeq ($(PLATFORM),nvidia)
-LINK = $(HIPCC) -gpu-architecture $(GPU_ARCH) $(filter %.o,$^) -o $@
+LINK = $(HIPCC) --gpu-architecture $(GPU_ARCH) $(filter %.o,$^) -o $@
 else
 LINK = $(HIPCC) --offload-arch=$(GPU_ARCH) $(filter %.o,$^) -o $@ && { python3 scripts/check_smem.py $@ || { mv $@ $@.miscompiled; exit 1; }; }
 endif

@@ -357,11 +357,22 @@ struct PpDepLog {
 };
 
 __host__ __device__ __forceinline__ uint32_t ld_acquire_u32(const uint32_t* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_NVIDIA__)
+    const uint32_t v = *(const volatile uint32_t*)p; // nvcc takes __atomic_load_n() for a function of the CPU
+    __threadfence();
+    return v;
+#else
     return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+#endif
 }
 
 __host__ __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_NVIDIA__)
+    __threadfence();
+    *(volatile uint32_t*)p = v;
+#else
     __atomic_store_n(p, v, __ATOMIC_RELEASE);
+#endif
 }
 
 struct PpTuState {
