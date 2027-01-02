@@ -6342,6 +6342,9 @@ struct PpIncFrame {
     uint32_t base_nl;
     uint32_t act_idx; // non-zero act_end => ftlc-style Pass-1 header replay frame!
     uint32_t act_end;
+    uint32_t rec;     // 1: this header is recorded, 2: it can't be
+    uint32_t rec_at;  // where its part of the recordings begins. Those of headers in it come behind, and are gone when it goes on
+    int      rec_if_sp;
 };
 
 __device__ __noinline__ void pp_eval_and_record_if_fb(
@@ -7990,30 +7993,25 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
         uint32_t cont_leader = UINT32_MAX;
         uint32_t cont_bytes  = 0;
 
-        int32_t      rec_fid         = -1;
-        int          rec_sp          = -1;
-        int          rec_entry_if_sp = 0;
-        uint32_t     rec_smark       = 0;
-        PpP1Act*     rec_acts        = nullptr;
-        HdrCacheDep* rec_deps        = nullptr;
-        uint32_t     rec_nacts       = 0;
-        uint32_t     rec_ndeps       = 0;
-        bool         rec_ok          = false;
+        // The headers that are recorded at the moment, all around the current one: see PpIncFrame::rec
+        PpP1Act*     rec_acts  = nullptr;
+        HdrCacheDep* rec_deps  = nullptr;
+        uint32_t     rec_nacts = 0;
+        uint32_t     rec_ndeps = 0;
         static constexpr uint32_t P1_MAX_REC_ACTS = 8192u;
         static constexpr uint32_t P1_MAX_REC_DEPS = 192u; // of one condition
 
+        auto recording = [&]() { return inc_sp > 0 && inc_stk[inc_sp - 1].rec == 1u; };
+        auto rec_fail  = [&]() { inc_stk[inc_sp - 1].rec = 2u; };
         auto rec_push_act = [&](uint64_t w0, uint32_t w1, uint32_t w2) {
-            if (!rec_ok) return;
+            if (!recording()) return;
             if (rec_nacts < P1_MAX_REC_ACTS) rec_acts[rec_nacts++] = {w0, w1, w2};
-            else rec_ok = false;
+            else rec_fail();
         };
         auto rec_push_dep = [&](uint64_t dh, uint32_t ddid) {
-            if (!rec_ok) return;
-            for (uint32_t k = 0; k < rec_ndeps; k++) {
-                if (rec_deps[k].hash == dh) { if (rec_deps[k].def_id != ddid) rec_ok = false; return; }
-            }
-            if (rec_ndeps < P1_MAX_REC_DEPS) rec_deps[rec_ndeps++] = {dh, ddid, 0u};
-            else rec_ok = false;
+            bool ok = true;
+            pp_rec_push_dep_h(rec_deps, rec_ndeps, P1_MAX_REC_DEPS, ok, dh, ddid);
+            if (!ok) rec_fail();
         };
         // Puts the macros that the directive has read into the recording
         auto rec_push_checks = [&](uint32_t dir) {
@@ -8035,7 +8033,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
             if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
             const char* fdata = vfs.d_data + fr.data_off;
             if (cont_pbal > 0 && fr.file_id == cont_fid && cont_leader < nchunks) {
-                if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+                if (recording()) rec_fail();
                 uint32_t close_rel = UINT32_MAX;
                 int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, &close_rel);
                 if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
@@ -8069,7 +8067,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
             }
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
-                if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+                if (recording()) rec_fail();
                 PpChunk& lc = my_chunks[nchunks - 1];
                 if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                     int b = (int)(gflags >> 4);
@@ -8081,14 +8079,14 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                     }
                 }
             }
-            if (rec_ok && inc_sp - 1 == rec_sp && nchunks > prev_nc) {
+            if (recording() && nchunks > prev_nc) {
                 const PpChunk& ec = my_chunks[nchunks - 1];
                 if (ec.line_start < 0x1000000u && !(ec.flags & (CHK_HAS_CONT | CHK_CONT_PREV | CHK_TU_END | CHK_TMPL_BLOB))) {
                     uint64_t w0 = ((uint64_t)ec.src_len << 32) | (uint64_t)ec.src_off;
                     uint32_t w2 = (ec.line_start & 0xFFFFFFu) | ((ec.flags & 0xFu) << 24) | ((uint32_t)P1ACT_CHUNK << 28);
                     rec_push_act(w0, ec.dir_id, w2);
                 } else {
-                    rec_ok = false;
+                    rec_fail();
                 }
             }
         };
@@ -8105,18 +8103,9 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                         if (d_p1_prof) atomicAdd(p1h.bumps + 2, 1u);
                         if (meta.act_cnt > 0) inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, 0, 0, 0, meta.act_off, meta.act_off + meta.act_cnt};
                         return;
-                    } else if (st_h == 0u && rec_fid < 0 && (de - ds) >= 2u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
-                        rec_smark = scr.mark();
-                        uint32_t acap = 0, dcap = 0;
-                        rec_acts = (PpP1Act*)scr.alloc(P1_MAX_REC_ACTS * sizeof(PpP1Act), acap);
-                        rec_deps = (HdrCacheDep*)scr.alloc(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
-                        if (acap >= P1_MAX_REC_ACTS * sizeof(PpP1Act) && dcap >= P1_MAX_REC_DEPS * sizeof(HdrCacheDep)) {
-                            rec_fid = fid; rec_sp = inc_sp; rec_entry_if_sp = if_sp;
-                            rec_nacts = 0; rec_ndeps = 0; rec_ok = true;
-                        } else {
-                            scr.restore(rec_smark);
-                            st_release_u32(p1h.state + fid, 3u);
-                        }
+                    } else if (st_h == 0u && rec_acts && (de - ds) >= 2u && atomicCAS(p1h.state + fid, 0u, 1u) == 0u) {
+                        inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u, 1u, rec_nacts, if_sp};
+                        return;
                     }
                 }
                 inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u};
@@ -8127,7 +8116,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
         struct RareArgs { PpVfsShared sh; GpuVfs vfs; PpIfFbCache iffb; PpIncFrame fr; };
         // Leaves the file to k_pp_skeleton, which starts it over.
         auto give_up = [&](uint32_t reason, uint32_t dir, uint32_t state) {
-            if (rec_fid >= 0 && p1h.state) st_release_u32(p1h.state + rec_fid, 0u);
+            for (int k = 0; k < inc_sp; k++) if (inc_stk[k].rec) st_release_u32(p1h.state + inc_stk[k].file_id, 0u);
             uint32_t fpos = atomicAdd(d_num_fb, 1u);
             d_fb_tus[fpos] = tu;
             if (d_fb_diag && fpos == 0u) { d_fb_diag[0] = (uint32_t)root_fid; d_fb_diag[1] = reason; d_fb_diag[2] = dir; d_fb_diag[3] = state; }
@@ -8139,6 +8128,12 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
 
         if (lane == 0) {
             scr.pos = 0;
+            if (p1h.state) {
+                uint32_t acap = 0, dcap = 0;
+                rec_acts = (PpP1Act*)scr.alloc(P1_MAX_REC_ACTS * sizeof(PpP1Act), acap);
+                rec_deps = (HdrCacheDep*)scr.alloc(P1_MAX_REC_DEPS * sizeof(HdrCacheDep), dcap);
+                if (acap < P1_MAX_REC_ACTS * sizeof(PpP1Act) || dcap < P1_MAX_REC_DEPS * sizeof(HdrCacheDep)) { rec_acts = nullptr; scr.pos = 0; }
+            }
             if (sh.tmpl_pp_len > 0) emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
             push_file_scalar(root_fid);
             s_ctrl[0] = (uint32_t)inc_sp;
@@ -8459,14 +8454,10 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                             emit_gap_with_cont(fr, fr.pos, fr.len, fr.line, 0, tail_did, false);
                         }
                         if (fr.file_id == cont_fid) { cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0; }
-                        if (rec_fid >= 0 && inc_sp - 1 == rec_sp) {
-                            if (rec_ok && if_sp == rec_entry_if_sp && cont_pbal == 0) {
-                                pp_commit_p1hdr_ni(p1h, rec_fid, rec_acts, rec_nacts);
-                            } else {
-                                st_release_u32(p1h.state + rec_fid, 3u);
-                            }
-                            scr.restore(rec_smark);
-                            rec_fid = -1; rec_sp = -1; rec_ok = false;
+                        if (fr.rec) {
+                            if (fr.rec == 1u && if_sp == fr.rec_if_sp && cont_pbal == 0) pp_commit_p1hdr_ni(p1h, fr.file_id, rec_acts + fr.rec_at, rec_nacts - fr.rec_at);
+                            else st_release_u32(p1h.state + fr.file_id, 3u);
+                            rec_nacts = fr.rec_at;
                         }
                         inc_sp--;
                         continue;
@@ -8497,7 +8488,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                     if (d_p1_prof) n_dirs_vis++;
 
                     if (dk == DIR_DEFINE) {
-                        if (rec_fid < 0 && cont_pbal == 0 && dir.macro_def_id != UINT32_MAX &&
+                        if (!recording() && cont_pbal == 0 && dir.macro_def_id != UINT32_MAX &&
                             cur_did + 3u < fr.dir_end) {
                             const VfsDirEntry& d1 = d_dirs[cur_did + 1u];
                             const VfsDirEntry& d2 = d_dirs[cur_did + 2u];
@@ -8512,7 +8503,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                         uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
                         if (dir.macro_def_id != UINT32_MAX) {
                             pp_install_macro_def(lst, sh, dir.macro_def_id, dir.arg_hash);
-                            if (rec_ok && inc_sp - 1 == rec_sp) {
+                            if (recording()) {
                                 rec_push_act(dir.arg_hash, dir.macro_def_id, ((uint32_t)P1ACT_DEF << 28));
                             }
                         }
@@ -8523,10 +8514,10 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                         uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
                         if (dir.arg_len > 0) {
                             pp_undef_macro(lst, sh, vfs.d_data + dir.arg_off, dir.arg_len, dir.arg_hash);
-                            if (rec_ok && inc_sp - 1 == rec_sp) {
+                            if (recording()) {
                                 if (dir.arg_len < 0x1000000u) {
                                     rec_push_act(dir.arg_hash, dir.arg_off, (dir.arg_len & 0xFFFFFFu) | ((uint32_t)P1ACT_UNDEF << 28));
-                                } else rec_ok = false;
+                                } else rec_fail();
                             }
                         }
                         if (d_p1_prof) t_def += clock64() - td0;
@@ -8537,7 +8528,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                         if (d_p1_prof) n_inc_vis++;
                         int32_t target = dir.resolved_fid;
                         if (target == -2) {
-                            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+                            if (recording()) rec_fail();
                             PpIncludeName name;
                             const RareArgs c{sh, vfs, iffb, fr};
                             PpScratch room = scr;
@@ -8551,7 +8542,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                         }
                         if (target < 0) { abort_fb = true; fb_reason = 4u; fb_dir = cur_did; break; } // not found
                         {
-                            bool rec_here = (rec_ok && inc_sp - 1 == rec_sp);
+                            bool rec_here = recording();
                             uint32_t word = (uint32_t)target >> 5;
                             uint32_t bit  = 1u << ((uint32_t)target & 31);
                             const VfsFileEntry& tf = vfs.d_files[target];
@@ -8583,17 +8574,17 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                     if (dk == DIR_PRAGMA_ONCE) {
                         uint32_t word = (uint32_t)fr.file_id >> 5;
                         lst.pragma_once[word] |= (1u << ((uint32_t)fr.file_id & 31));
-                        if (rec_ok && inc_sp - 1 == rec_sp) rec_push_act(0u, 0u, (uint32_t)P1ACT_ONCE << 28);
+                        if (recording()) rec_push_act(0u, 0u, (uint32_t)P1ACT_ONCE << 28);
                         continue;
                     }
                     if (dk == DIR_PRAGMA_PACK) {
                         uint32_t plen = dir.global_end - dir.global_start;
                         emit_chunk(fr.file_id, dir.global_start, plen, line_start_no, CHK_RAW_COPY_SAFE, UINT32_MAX);
-                        if (rec_ok && inc_sp - 1 == rec_sp) {
+                        if (recording()) {
                             if (line_start_no < 0x1000000u) {
                                 rec_push_act(((uint64_t)plen << 32) | (uint64_t)dir.global_start, 0u,
                                              (line_start_no & 0xFFFFFFu) | ((uint32_t)P1ACT_PRAGMA_PACK << 28));
-                            } else rec_ok = false;
+                            } else rec_fail();
                         }
                         continue;
                     }
@@ -8633,22 +8624,22 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                                 int32_t mid = (bd.arg_len > 0)
                                               ? pp_bc_lookup_global(lst, sh, vfs.d_data + bd.arg_off, bd.arg_len, bd.arg_hash) : -1;
                                 cond = (bk == DIR_IFDEF) ? (mid >= 0) : (mid < 0);
-                                if (rec_ok && inc_sp - 1 == rec_sp) {
-                                    const bool is_own_guard = bk == DIR_IFNDEF && b_idx == d_fdir_start[rec_fid] && d_file_pure_guard[rec_fid]; // the #include has asked for it already
+                                if (recording()) {
+                                    const bool is_own_guard = bk == DIR_IFNDEF && b_idx == d_fdir_start[fr.file_id] && d_file_pure_guard[fr.file_id]; // the #include has asked for it already
                                     if (!is_own_guard) rec_push_dep(bd.arg_hash, mid >= 0 ? lst.macros[mid].def_id : UINT32_MAX);
                                 }
                             } else if (bk == DIR_IF || bk == DIR_ELIF) {
-                                bool rec_this_if = (rec_ok && inc_sp - 1 == rec_sp);
+                                bool rec_this_if = recording(), rec_fine = true;
                                 int64_t bc_val = 0;
                                 if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
                                     pp_eval_if_bc(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals)) {
                                     cond = (bc_val != 0);
                                     if (d_p1_prof) n_if_dir++;
-                                    if (rec_this_if) pp_rec_if_bc_deps_ni(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, UINT32_MAX, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok);
+                                    if (rec_this_if) pp_rec_if_bc_deps_ni(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, UINT32_MAX, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_fine);
                                 } else {
                                     bool hit_fb_cache = pp_check_if_fb_cache_ni(
                                         lst, sh, iffb, b_idx, rec_this_if,
-                                        UINT32_MAX, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok, cond);
+                                        UINT32_MAX, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_fine, cond);
                                     if (d_p1_prof) n_if_dir++;
                                     if (!hit_fb_cache) {
                                         const RareArgs c{sh, vfs, iffb, fr};
@@ -8665,9 +8656,10 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                                         // what it depends on is in the cache now, unless that had no room
                                         bool same = false;
                                         if (rec_this_if && !pp_check_if_fb_cache_ni(lst, sh, iffb, b_idx, true, UINT32_MAX,
-                                                                                    rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok, same)) rec_ok = false;
+                                                                                    rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_fine, same)) rec_fine = false;
                                     }
                                 }
+                                if (!rec_fine) rec_fail();
                             }
                             if (cond) {
                                 uint32_t b_re = bd.global_end - fr.data_off;
@@ -8685,7 +8677,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
                             b_idx = next_b;
                         }
                         if (abort_fb) break;
-                        if (rec_ok && inc_sp - 1 == rec_sp) rec_push_checks(cur_did);
+                        if (recording()) rec_push_checks(cur_did);
                         if (!taken && end_i < fr.dir_end) {
                             const VfsDirEntry& ed = d_dirs[end_i];
                             uint32_t er = ed.global_end - fr.data_off;
@@ -8716,7 +8708,6 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
         }
 
         if (lane == 0) {
-            if (rec_fid >= 0 && p1h.state) st_release_u32(p1h.state + rec_fid, 3u);
             emit_chunk(root_fid, 0, 1, 1, CHK_TU_END);
             d_tu_chunk_counts[tu]   = nchunks;
             d_states[tu].num_macros = lst.num_macros;
@@ -10536,7 +10527,7 @@ struct GpuPpCache : PpHeaders {
     // Per-file table sizes, raised when a file needs more and kept for the next batches.
     uint32_t macro_cap = 0;
     uint32_t chunk_cap = 0;
-    uint32_t skel_scr_sz = 262144u;   // scratch of one k_pp_skeleton worker
+    uint32_t skel_scr_sz = 393216u;   // scratch of one k_pp_skeleton worker
     uint32_t notes_cap = 256u;
     uint64_t stage_min = 0;
     // Diagnostics

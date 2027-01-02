@@ -60,6 +60,8 @@ case("inline_uses_something_of_the_file", {"a.h": "static inline int get(void) {
      each('static int own = @;\nenum { OWN = @ * 100 };\n#include "a.h"\nint main(void) { printf("%d\\n", get()); return 0; }', **{"@": [1, 2, 3]}))
 case("typeof_something_of_the_file", {"a.h": "struct a { char c; __typeof__(own) x; };\nextern __typeof__(own) other;\n"},
      each('extern @ own;\n#include "a.h"\n@ own, other;\nint main(void) { printf("%d %d\\n", (int)sizeof(struct a), (int)sizeof(other)); return 0; }', **{"@": ["char", "short", "double"]}))
+case("typeof_a_function", {"f.h": "static inline yes_t f(small_t x) { return x > 1; }\nextern yes_t g(small_t);\n", "a.h": "_Static_assert(__builtin_types_compatible_p(__typeof__(f), __typeof__(g)), \"alike\");\nextern __typeof__(f) h;\n"},
+     each('typedef @ yes_t;\ntypedef short small_t;\n#include "f.h"\n#include "a.h"\nyes_t h(small_t x) { return f(x) + 1; }\nint main(void) { printf("%d %d\\n", (int)sizeof(h(2)), (int)h(2)); return 0; }', **{"@": ["char", "_Bool", "long"]}))
 case("same_text_twice", {"x.h": "extern int again(int);\nstruct fwd;\ntypedef struct fwd fwd_t;\n", "a.h": '#include "x.h"\nstruct a { fwd_t *p; };\n#include "x.h"\n'},
      ['#include "a.h"\n#include "x.h"\nint again(int x) { return x + 1; }\nint main(void) { printf("%d\\n", again(2)); return 0; }',
       '#include "x.h"\n#include "a.h"\nint again(int x) { return x + 2; }\nint main(void) { printf("%d\\n", again(2)); return 0; }'] * 2)

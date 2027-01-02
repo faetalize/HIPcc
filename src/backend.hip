@@ -4932,6 +4932,8 @@ static SetBatch read_batch(BackendPool& D, const TokenStreamSoA& ts, const SegIt
     return B;
 }
 
+static const char* error_text(int32_t code);
+
 // Declares the drafts like files, and keeps the tables of those that are fine. Returns how many.
 static uint32_t declare_sets(BackendPool& D, const TokenStreamSoA& ts, const SegItems& segs, const SetBatch& B, const std::vector<SetDraft>& drafts, bool tr) {
     BackendPool& P = g_sets_pool;
@@ -4981,7 +4983,13 @@ static uint32_t declare_sets(BackendPool& D, const TokenStreamSoA& ts, const Seg
         const TuEnv& e = envs[i];
         auto give_up = [&](const char* why) { if (tr) fprintf(stderr, "[TRACE] set %u of %u segments can't be used: %s\n", i, (uint32_t)drafts[i].segs.size(), why); };
         if (R.stuck) { give_up("the size of a type is missing"); continue; }
-        if (e.init_error_len || e.init_error_code) { give_up("an error"); continue; }
+        if (e.init_error_len || e.init_error_code) {
+            std::string why = "a mistake";
+            if (tr && !(e.init_error_off & 0x80000000u)) { const std::vector<char> text = read_back(ts.d_src + (e.init_error_off > 120u ? e.init_error_off - 120u : 0u), 200u); why = std::string(e.init_error_code ? error_text(e.init_error_code) : "a value") + " at " + std::string(text.begin(), text.end()); }
+            for (char& ch : why) if (ch < ' ') ch = ' ';
+            give_up(why.c_str());
+            continue;
+        }
         if (e.rodata_size || e.data_size || e.bss_size || e.num_data_relocs || e.num_custom_secs || e.num_cdata_items || e.asm_text_used || e.num_top_asms || e.has_real_asm) { give_up("it has data"); continue; }
         std::vector<TypeRec>  types = read_back(e.types, e.num_types);
         std::vector<FieldRec> fields = read_back(e.fields, e.num_fields);
@@ -5074,7 +5082,12 @@ static uint32_t make_sets(BackendPool& D, const TokenStreamSoA& ts, const SegIte
     for (const auto& f : files) if (f.second.size() > 1u) for (SetDraft& d : plan.plan(f.second, refused)) drafts.push_back(std::move(d));
     for (uint32_t s = 0; s < B.n_segs; s++) if (!plan.can_be_part(s)) g_decl_sets.refused.emplace(B.names[s], (uint8_t)1);
     const auto t1 = std::chrono::high_resolution_clock::now();
+    uint64_t all = 0, covered = 0;
+    for (uint32_t u : B.uses) all += B.count[u];
+    for (const SetDraft& d : drafts) covered += d.tokens * d.files;
+    if ((double)covered < set_share() * (double)all) { if (tr) fprintf(stderr, "[TRACE] sets would only have %.0f %% of all tokens\n", 100.0 * (double)covered / (double)all); drafts.clear(); }
     const uint32_t made = drafts.empty() ? 0u : declare_sets(D, ts, segs, B, drafts, tr);
+    g_sets_pool.release_all(); // not needed again for a long time
     const auto t2 = std::chrono::high_resolution_clock::now();
     if (tr) fprintf(stderr, "[TRACE] %u new sets of declarations: %.1f ms to choose them, %.1f ms to declare them\n", made, std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
     return made;
@@ -5094,8 +5107,9 @@ static FileItems prepare_files(BackendPool& D, const TokenStreamSoA& ts, uint32_
     else if (S.lacks(B, c)) {
         make_sets(D, ts, segs, B, tr);
         c = S.choose(B, denied);
-        if (S.lacks(B, c)) { S.wait = S.patience; S.patience = std::min(S.patience * 2u, 16u); } else S.patience = 1u;
+        if (S.lacks(B, c)) { S.wait = S.patience; S.patience = std::min(S.patience * 4u, 64u); } else S.patience = 1u;
     }
+    if ((double)c.covered < set_share() * (double)c.all) { c.sets.clear(); c.of_file.assign(num_tus, UINT32_MAX); }
     SharedText rest = ts.shared;
     FileItems files;
     uint32_t conflicts = 0u;

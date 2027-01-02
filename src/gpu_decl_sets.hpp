@@ -8,7 +8,7 @@
 // A declaration means the same in a set as in a file if all names in it do. So a set must not mention a name that it doesn't
 // declare itself and the file does. Such names are the open names of a set: k_set_conflicts() looks for them in everything else
 // that the file declares, and a file with one can't use the set. Functions don't count, because nobody reads their types
-// and bodies before the file needs them (DeferredFuncDecl). What takes room in the sections of an object, like variables and
+// and bodies before the file needs them (DeferredFuncDecl), except in a typeof. What takes room in the sections of an object, like variables and
 // asm, is never part of a set, and neither is what stands between `#pragma pack`s.
 //
 // DeclSets::choose() finds the sets for the files of a batch, and SetPlanner makes new ones. Both run on the CPU.
@@ -268,11 +268,15 @@ struct DeclSet {
 // How many tokens a set must have at least. Small tests need a lower number.
 static uint64_t set_tokens() { const char* e = getenv("HIP_CC_SET_TOKENS"); return e ? strtoull(e, nullptr, 10) : 2000u; }
 
+// How much of all tokens of a batch must come from sets. Copying and checking them takes time, too: the files of Linux have about half of their
+// tokens in common in groups, and take 2 % longer with sets, also if these are all there.
+static double set_share() { return getenv("HIP_CC_SET_TOKENS") ? 0.0 : 0.65; }
+
 // What a set that isn't declared yet consists of: segments of the batch, in the order of one of its files.
 struct SetDraft {
     std::vector<uint32_t> segs; std::vector<uint64_t> open;
     std::vector<std::pair<uint64_t, uint32_t>> typedefs; // that are declared more than once: the hash of the name, and a place in the text
-    uint32_t flags; uint64_t tokens;
+    uint32_t flags; uint64_t tokens; uint32_t files; // how many it was made for
 };
 
 // Chooses the segments of new sets.
@@ -346,6 +350,21 @@ private:
             if (!pointer && !outside) g.sized.push_back(number(val[p], SKEY_TYPE));
         }
     }
+    // Nobody reads the type of a function before a file needs it, unless it is in a typeof. Then the types in its declaration have to be known, too
+    void read_functions_in_typeofs() {
+        std::vector<uint8_t> asked(key_of.size(), 0u);
+        for (const Seg& g : segs) for (uint32_t n : g.needs) asked[n] = 1u;
+        for (uint32_t s = 0; s < B.n_segs; s++) {
+            bool more = false;
+            for (uint32_t i = seg_items[s]; i < seg_items[s + 1u]; i++) {
+                if (items[i].meta >> 24 != PRE_FUNC || item_names[i].name == AO_NONE) continue;
+                const uint32_t n = number(val[item_names[i].name], SKEY_ANY);
+                if (n < asked.size() && asked[n]) { find_needs(segs[s], items[i].start_pos, items[i].end_pos, false, false); more = true; }
+            }
+            if (more) tidy(segs[s]);
+        }
+    }
+    static void tidy(Seg& g) { for (auto* v : {&g.needs, &g.has, &g.sized}) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); } }
     void declares(Seg& g, uint64_t name, SetKeyKind k) { const uint32_t n = number(name, k); g.has.push_back(n); somewhere[n] = 1u; }
     uint32_t behind_attributes(uint32_t p, uint32_t e) const {
         while (p < e && kind[p] == TK_ATTRIBUTE) { int open = 0; do { p++; if (p < e) open += (kind[p] == TK_LPAREN) - (kind[p] == TK_RPAREN); } while (p < e && open); p++; }
@@ -423,7 +442,7 @@ private:
                 if (from < end_pos) g.plain = false;
             }
         }
-        for (auto* v : {&g.needs, &g.has, &g.sized}) { std::sort(v->begin(), v->end()); v->erase(std::unique(v->begin(), v->end()), v->end()); }
+        tidy(g);
     }
 
     // The keys that the segment needs, also because it needs the size of a type.
@@ -478,7 +497,7 @@ public:
             if (B.is_packed(k)) bad[B.uses[k]] = 1u;
         }
         auto shared = [&](uint32_t s) { uint32_t c = 0; for (uint32_t w = 0; w < words; w++) c += (uint32_t)__builtin_popcountll(in[(size_t)s * words + w]); return c > 1u; };
-        if (segs.empty()) { segs.resize(B.n_segs); for (uint32_t s = 0; s < B.n_segs; s++) read(s); } // of all files: names from elsewhere matter, too
+        if (segs.empty()) { segs.resize(B.n_segs); for (uint32_t s = 0; s < B.n_segs; s++) read(s); read_functions_in_typeofs(); } // of all files: names from elsewhere matter, too
         // Segments with the same files are one thing from here on
         struct Group { const uint64_t* in; float tokens; std::vector<uint32_t> segs; };
         std::vector<Group> groups;
@@ -527,7 +546,7 @@ public:
             if (value[c] * (float)count[c] < (float)set_tokens() * 25.0f) continue; // also for a single file, which would take longer than all others. It is rarely compiled only once
             std::vector<uint8_t> mine(B.n_segs, 0u);
             for (size_t g = 0; g < m; g++) if (has[c][g] != 0.0f) for (uint32_t s : groups[g].segs) mine[s] = 1u;
-            SetDraft d; d.flags = B.flags[files[members[c][0]]];
+            SetDraft d; d.flags = B.flags[files[members[c][0]]]; d.files = count[c];
             const uint32_t file = files[members[c][0]];
             for (uint32_t k = B.tu_segs[file]; k < B.tu_segs[file + 1u]; k++) if (mine[B.uses[k]]) { d.segs.push_back(B.uses[k]); mine[B.uses[k]] = 0u; }
             close(d);
