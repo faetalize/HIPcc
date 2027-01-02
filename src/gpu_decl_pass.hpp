@@ -1081,6 +1081,25 @@ struct ConstEval {
         lct = 0;
     }
 
+    // Is the token p inside of parentheses with a `?:`, `&&` or `||`? Only then it can be in a branch that is not taken.
+    __device__ __noinline__ bool in_choice(uint32_t from, uint32_t to, uint32_t p) const {
+        uint32_t open = p;
+        int depth = 0;
+        for (uint32_t q = from; q < p; q++) {
+            const uint8_t k = cur.kinds[q];
+            if (k == TK_LPAREN && depth++ == 0) open = q;
+            else if (k == TK_RPAREN && depth) depth--;
+        }
+        if (!depth) return false;
+        depth = 0;
+        for (uint32_t q = open; q < to; q++) {
+            const uint8_t k = cur.kinds[q];
+            if (k == TK_QUEST || k == TK_LOR || k == TK_LAND) return true;
+            if (k == TK_LPAREN) depth++;
+            else if (k == TK_RPAREN && --depth == 0) return false;
+        }
+        return false;
+    }
     __device__ __noinline__ bool check_const_p_range(uint32_t arg_s, uint32_t arg_e, int cdep, int64_t* out_val = nullptr) {
         if (cdep > 48 || arg_s >= arg_e || arg_e - arg_s > 16384) return false;
         while (arg_s + 1 < arg_e && cur.kinds[arg_s] == TK_LPAREN && cur.kinds[arg_e - 1] == TK_RPAREN) {
@@ -1199,7 +1218,7 @@ struct ConstEval {
         // that has a choice in it is looked at on its own, which takes longer.
         bool skip_unused = false;
         auto once_more = [&](uint32_t& p) {
-            if (skip_unused || !choices) return false;
+            if (skip_unused || !choices || !in_choice(arg_s, arg_e, p)) return false;
             skip_unused = true;
             p = arg_s - 1u; // the loop adds one
             return true;

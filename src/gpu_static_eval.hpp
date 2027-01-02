@@ -42,7 +42,10 @@ struct StaticEval {
         const uint8_t k = type(v.tid).kind;
         if (v.lval && v.has_sym && k == TY_VOID) { v.tid = TID_VOIDPTR; v.lval = false; return v; } // a function
         if (k == TY_ARRAY || k == TY_FUNC) { v.tid = ty_decay(env, v.tid); v.lval = false; return v; }
-        if (!v.lval) return v;
+        return v.lval ? read_variable(v) : v;
+    }
+    // Apart from value(), which is part of every level of the recursion: one more StaticVal there, and a file of Linux runs out of stack
+    __device__ __noinline__ StaticVal read_variable(const StaticVal& v) {
         StaticVal c;
         return constant_variable(v, c) ? c : fail();
     }
