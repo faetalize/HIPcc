@@ -12,6 +12,7 @@ FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-val
 PER_THREAD_STREAM := -fgpu-default-stream=per-thread
 
 # PLATFORM=nvidia builds for NVIDIA with nvcc. It needs CUDA, and of HIP only the headers. Some files take several minutes to compile.
+# Experimental: SQLite and Lua work on an RTX 3090, but deeply nested code can overflow the stack, and scripts/regress.sh crashes.
 ifeq ($(PLATFORM),nvidia)
 HIPCC := nvcc
 # 20011 is an error: a function of the CPU, called on the GPU, does nothing there. Without it, the locks of the preprocessor did
