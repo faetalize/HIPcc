@@ -464,6 +464,7 @@ struct SharedText {
     uint32_t* d_part = nullptr;     // [size / ST_PART + 1]: the segment that the first byte of each part belongs to
     uint32_t* d_base = nullptr;     // [file * n_segs + segment]: where it begins in the text that the file would have by itself
     TuDesc*   d_desc = nullptr;     // [n_segs]: tok_start and tok_count
+    uint64_t* d_names = nullptr;    // [n_segs * 2]: a hash of the text, the same in every batch. A file's second use of a segment has the same one
 };
 
 __device__ __forceinline__ uint32_t st_segment(const SharedText& st, uint32_t off) {

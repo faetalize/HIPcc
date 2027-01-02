@@ -10,7 +10,9 @@
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include "gpu_cub.hpp"
+#include <array>
 #include <chrono>
+#include <tuple>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -4125,7 +4127,8 @@ struct BackendPool {
     DevBuf csecs, cdata, asm_text;
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
     DevBuf def_claimed, live_def_idx, slow_structs, struct_scratches, large_structs, pend_a, pend_b;
-    DevBuf file_counts, big_inits, top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_cuts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
+    DevBuf set_batch, set_lists, set_tables, set_moved;
+    DevBuf file_counts, big_inits, top_asm_room, pre_kinds, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_cuts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches, outgrown, flow_scratch, flow_trace, ir_info, ir_edges, ir_level, data_owners;
@@ -4152,7 +4155,7 @@ struct BackendPool {
         raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
         def_claimed.release(); live_def_idx.release(); slow_structs.release(); struct_scratches.release(); large_structs.release(); pend_a.release(); pend_b.release();
-        file_counts.release(); big_inits.release(); top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_cuts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
+        file_counts.release(); big_inits.release(); top_asm_room.release(); for (DevBuf* b : {&set_batch, &set_lists, &set_tables, &set_moved, &pre_kinds, &ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_cuts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
@@ -4174,6 +4177,9 @@ struct BackendPool {
 // Two batches can be in the back end: the functions of one are compiled while another thread does the declarations of the
 // next. What holds declarations exists twice, what only one of the halves needs once.
 static BackendPool g_backend_pools[2], g_declarations_pool, g_functions_pool;
+static BackendPool g_sets_pool; // the tables of sets of declarations while they are made
+
+#include "gpu_decl_sets.hpp"
 
 // How much stack the GPU code that is launched next has. The setting counts for all threads, and with more stack than usual there
 // is only enough memory for one of them at a time.
@@ -4208,7 +4214,8 @@ static std::string tokens_text(const TokenStreamSoA& ts, uint32_t k, uint32_t n)
 }
 
 void gpu_release_backend_pool() {
-    for (BackendPool* p : {&g_backend_pools[0], &g_backend_pools[1], &g_declarations_pool, &g_functions_pool}) p->release_all();
+    for (BackendPool* p : {&g_backend_pools[0], &g_backend_pools[1], &g_declarations_pool, &g_functions_pool, &g_sets_pool}) p->release_all();
+    g_decl_sets.clear();
     ir_optimize_flat_release();
 }
 
@@ -4285,7 +4292,7 @@ struct StructReaders {
 };
 static void layout_all_deferred_structs(
     BackendPool& P, const TokenStreamSoA& ts, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs, const StructReaders& readers,
-    uint32_t* d_cnt, uint32_t first_blocks, uint32_t sm_cnt, uint32_t& passes, uint32_t& first_rem)
+    uint32_t* d_cnt, uint32_t first_blocks, uint32_t sm_cnt, uint32_t& passes, uint32_t& first_rem, bool& is_stuck)
 {
     uint32_t* d_in  = P.pend_a.ensure<uint32_t>(max_defs);
     uint32_t* d_out = P.pend_b.ensure<uint32_t>(max_defs);
@@ -4309,6 +4316,7 @@ static void layout_all_deferred_structs(
     // without progress mean the rest contain themselves, which only invalid code can do.
     for (uint32_t tag = 3u, stuck = 0u, waiting = cnt[1]; pend > 0u; tag = (tag < 255u) ? tag + 1u : 2u) {
         const bool force = (stuck == 2u);
+        is_stuck |= force;
         if (waiting) {
             readers.start();
             k_read_waiting_structs<<<readers.groups(pend), StructScratch::LANES>>>(ts, d_defs, d_in, pend, d_def_cnt, max_defs, d_envs, readers.d_scratch, force ? 1u : 0u, readers.d_large + 1, readers.d_large);
@@ -4374,26 +4382,28 @@ static void declare_in_any_order(BackendPool& P, AoRun r, const FileItems& f, ui
     k_ao_settle<<<settle, 64>>>(r, 1u);
 }
 
-// Finds the declarations of all files. Each different segment of text is looked at once.
-static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uint32_t num_tus) {
-    FileItems f{};
+// The sums of all entries before each, and of all n.
+static uint32_t sum_up(BackendPool& P, const uint32_t* in, uint32_t* out, uint32_t n) {
+    size_t bytes = 0;
+    HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, bytes, in, out, n));
+    HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(P.prim_tmp.ensure<uint8_t>(bytes + 16), bytes, in, out, n));
+    uint32_t all = 0;
+    HIP_CHECK(hipMemcpy(&all, out + n - 1u, sizeof(all), hipMemcpyDeviceToHost));
+    return all;
+}
+// The declarations of the segments: those of segment s begin at d_first[d_seg_parts[s]]
+struct SegItems { PreDeclItem* d_items; uint32_t n; uint32_t *d_seg_parts, *d_first; };
+// Finds them. Each different segment of text is looked at once.
+static SegItems find_declarations(BackendPool& P, const TokenStreamSoA& ts) {
     const SharedText& st = ts.shared;
     const uint32_t cores = (uint32_t)gpu_dev_info().sm_count;
-    auto groups = [&](uint32_t n, uint32_t lanes = 256u) { return std::max(1u, std::min(cores * 16u, (n + lanes - 1u) / lanes)); };
-    auto sums = [&](const uint32_t* in, uint32_t* out, uint32_t n) {
-        size_t bytes = 0;
-        HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, bytes, in, out, n));
-        HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(P.prim_tmp.ensure<uint8_t>(bytes + 16), bytes, in, out, n));
-        uint32_t all = 0;
-        HIP_CHECK(hipMemcpy(&all, out + n - 1u, sizeof(all), hipMemcpyDeviceToHost));
-        return all;
-    };
-    uint32_t* d_next = P.pre_next.ensure<uint32_t>(5); // for k_decl_prescan, the three counts of k_file_items, for k_pre_cuts
-    HIP_CHECK(hipMemsetAsync(d_next, 0, 5u * sizeof(uint32_t)));
+    auto groups = [&](uint32_t n) { return std::max(1u, std::min(cores * 16u, (n + 255u) / 256u)); };
+    uint32_t* d_next = P.pre_next.ensure<uint32_t>(2); // for k_decl_prescan, for k_pre_cuts
+    HIP_CHECK(hipMemsetAsync(d_next, 0, 2u * sizeof(uint32_t)));
     uint32_t* d_seg_n = P.pre_seg_n.ensure<uint32_t>(st.n_segs + 1u);
     uint32_t* d_seg_parts = P.pre_seg_parts.ensure<uint32_t>(st.n_segs + 1u);
     k_count_parts<<<groups(st.n_segs + 1u), 256>>>(st.d_desc, st.n_segs, d_seg_n);
-    const uint32_t n_parts = sums(d_seg_n, d_seg_parts, st.n_segs + 1u);
+    const uint32_t n_parts = sum_up(P, d_seg_n, d_seg_parts, st.n_segs + 1u);
     PrePart* d_parts = P.pre_parts.ensure<PrePart>(n_parts + 1u);
     uint32_t* d_cuts = P.pre_cuts.ensure<uint32_t>(n_parts + 1u);
     uint32_t* d_place = P.pre_place.ensure<uint32_t>(n_parts + 1u);
@@ -4403,22 +4413,30 @@ static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uin
     HIP_CHECK(hipMemsetAsync(d_cnts + n_parts, 0, sizeof(uint32_t)));
     if (n_parts) {
         k_list_parts<<<groups(st.n_segs), 256>>>(d_seg_parts, st.n_segs, d_parts);
-        k_pre_cuts<<<std::min(n_parts, cores * 32u), 32>>>(ts, d_parts, n_parts, d_next + 4, d_cuts);
+        k_pre_cuts<<<std::min(n_parts, cores * 32u), 32>>>(ts, d_parts, n_parts, d_next + 1, d_cuts);
         k_decl_prescan<<<std::min(n_parts, cores * 10u), 32>>>(ts, d_parts, d_cuts, n_parts, d_next, d_raw, d_place, d_cnts);
     }
-    const uint32_t different = sums(d_cnts, d_first, n_parts + 1u);
+    const uint32_t different = sum_up(P, d_cnts, d_first, n_parts + 1u);
     PreDeclItem* d_packed = P.pre_packed.ensure<PreDeclItem>(different + 1u);
     if (different) k_pack_items<<<std::min(n_parts, cores * 32u), 32>>>(d_raw, d_place, d_cnts, d_first, n_parts, d_packed);
     if (different) k_top_asm_measure<<<groups(different), 256>>>(ts, d_packed, different);
-
+    return {d_packed, different, d_seg_parts, d_first};
+}
+// Lists the declarations of each file. st: the text of the batch, but the files can have fewer segments than there
+static FileItems list_declarations(BackendPool& P, const SharedText& st, const SegItems& segs, uint32_t num_tus) {
+    FileItems f{};
+    const uint32_t cores = (uint32_t)gpu_dev_info().sm_count;
+    auto groups = [&](uint32_t n) { return std::max(1u, std::min(cores * 16u, (n + 255u) / 256u)); };
+    uint32_t* d_kinds = P.pre_kinds.ensure<uint32_t>(3); // see k_file_items()
+    HIP_CHECK(hipMemsetAsync(d_kinds, 0, 3u * sizeof(uint32_t)));
     uint32_t* d_use_n = P.pre_use_n.ensure<uint32_t>(st.n_uses + 1u);
     uint32_t* d_use_first = P.pre_use_first.ensure<uint32_t>(st.n_uses + 1u);
-    k_count_uses<<<groups(st.n_uses + 1u), 256>>>(st, d_seg_parts, d_first, d_use_n);
-    f.n_items = sums(d_use_n, d_use_first, st.n_uses + 1u);
+    k_count_uses<<<groups(st.n_uses + 1u), 256>>>(st, segs.d_seg_parts, segs.d_first, d_use_n);
+    f.n_items = sum_up(P, d_use_n, d_use_first, st.n_uses + 1u);
     uint32_t* d_win_n = P.pre_win_n.ensure<uint32_t>(num_tus + 1u);
     f.file_windows = P.pre_file_windows.ensure<uint32_t>(num_tus + 1u);
     k_count_windows<<<groups(num_tus + 1u), 256>>>(st, d_use_first, num_tus, d_win_n);
-    f.n_windows = sums(d_win_n, f.file_windows, num_tus + 1u);
+    f.n_windows = sum_up(P, d_win_n, f.file_windows, num_tus + 1u);
     f.items   = P.pre_items.ensure<PreDeclItem>(f.n_items + 1u);
     f.base    = P.ao_base.ensure<uint32_t>(f.n_windows + 1u);
     f.cnts    = P.pre_cnts.ensure<uint32_t>(f.n_windows + 1u);
@@ -4427,9 +4445,9 @@ static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uin
     k_list_windows<<<std::min(num_tus, cores * 16u), 64>>>(st, d_use_first, f.file_windows, num_tus, f.base, f.cnts, f.file_of);
     uint32_t* d_room = P.top_asm_room.ensure<uint32_t>(num_tus + 1u);
     HIP_CHECK(hipMemsetAsync(d_room, 0, sizeof(uint32_t) * (num_tus + 1u)));
-    k_file_items<<<std::min(f.n_windows, cores * 8u), PRE_WINDOW>>>(st, d_seg_parts, d_first, d_packed, d_use_first, f.base, f.cnts, f.file_of, f.n_windows, num_tus, f.items, d_next + 1, d_room);
+    k_file_items<<<std::min(f.n_windows, cores * 8u), PRE_WINDOW>>>(st, segs.d_seg_parts, segs.d_first, segs.d_items, d_use_first, f.base, f.cnts, f.file_of, f.n_windows, num_tus, f.items, d_kinds, d_room);
     HIP_CHECK(hipMemcpy(&f.asm_room, d_room + num_tus, sizeof(uint32_t), hipMemcpyDeviceToHost));
-    HIP_CHECK(hipMemcpy(f.kinds, d_next + 1, sizeof(f.kinds), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(f.kinds, d_kinds, sizeof(f.kinds), hipMemcpyDeviceToHost));
     return f;
 }
 
@@ -4588,34 +4606,35 @@ __global__ void k_set_stack_bytes(TuEnv* d_envs, uint32_t num_tus, uint32_t byte
 // Compiles the batch once; returns the full tables as a TuTable bit mask, in
 // which case `out` holds no objects.
 // Declares everything and finds the functions to compile. `functions` is what is left to do with them, in whichever thread.
-static uint32_t run_backend_once(
-    std::function<uint32_t()>& functions, BackendPool& P,
-    const TokenStreamSoA& ts,
-    TuDesc* d_tus, uint32_t num_tus,
-    CompileProfile& prof,
-    CompiledObjResult& out,
-    const std::vector<uint32_t>& flags_of, // each file
-    TableScale& scale, bool first)
+// What is known after the declarations of some files.
+struct Declared {
+    uint32_t full = 0u;           // a table that was too small, or 0: see TuTable
+    bool stuck = false;           // some structs need the size of something that has none
+    std::vector<TuEnv> h_envs;    // as they were at first
+    TuEnv* d_envs; uint64_t n_syms, n_data; uint8_t* d_all_data;
+    FuncJob* d_raw_jobs; uint32_t *d_fcnt, *d_foff, *d_bumps;
+    DeferredFuncDecl* d_deferred; uint32_t h_n_def_pre, h_n_str_pre, h_ni_pre, h_n_slow_str, layout_passes, layout_p0_rem;
+    hipEvent_t de_cl = nullptr, de_pre = nullptr, de_3a = nullptr, de_3sf = nullptr, de_3ss = nullptr, de_3s = nullptr, de_3f = nullptr, de_3i = nullptr; // for HIP_CC_TRACE
+    std::array<hipEvent_t*, 8> events() { return {&de_cl, &de_pre, &de_3a, &de_3sf, &de_3ss, &de_3s, &de_3f, &de_3i}; }
+};
+// The sets that the files of a batch use, with their places in it.
+struct SetsInUse {
+    std::vector<SetUse> uses; std::vector<SetTables> tables;
+    SetUse* d_uses = nullptr; SetTables* d_tables = nullptr;
+    uint32_t funcs = 0u; // all entries that the files get of SetTables::funcs
+    const SetTables* of(uint32_t file) const { return uses[file].set == UINT32_MAX ? nullptr : &tables[uses[file].set]; }
+};
+// Declares everything that is in `files`. sets: what some of them start with, or null. P: for the results, D: for what is only needed until
+// the functions are compiled
+static void declare_files(Declared& R, BackendPool& P, BackendPool& D, const TokenStreamSoA& ts, const FileItems& files, const SetsInUse* sets, TuDesc* d_tus, uint32_t num_tus,
+                          const std::vector<uint32_t>& flags_of, const TableScale& scale, std::function<void()>* start_bg_pin, bool tr)
 {
-    uint32_t compile_flags = 0u; // that any file has
-    for (uint32_t f : flags_of) compile_flags |= f;
-    const StackLimit stack(scale.mul[TBL_STACK]);
-    P.init_events();
-
-    BackendPool& D = g_declarations_pool; // for what is not needed after this half
-    static ScaleMemory sizes;
-    static std::mutex sizes_lock;
-    const uint32_t kind = compile_flags * 2u + (num_tus <= 8u ? 1u : 0u);
-    if (first) {
-        std::lock_guard<std::mutex> lk(sizes_lock);
-        scale = sizes.start(kind, num_tus);
-    }
-    const FileItems files = find_declarations(D, ts, num_tus);
 
     // The tables of all files together decide how many files fit into memory, so each file gets what its declarations are likely to need:
     // about a third more than the most of any file of Linux, GCC, curl, waytator, SQLite and others. One that needs more is set aside,
     // or the batch is done again.
-    std::vector<TuEnv> h_envs(num_tus);
+    std::vector<TuEnv>& h_envs = R.h_envs;
+    h_envs.resize(num_tus);
     uint64_t n_types = 0, n_fields = 0, n_params = 0, n_syms = 0, n_rodata = 0, n_data = 0, n_drelocs = 0, n_synth = 0, n_cdata = 0, n_asm = 0, n_jobs = 0;
     {
         const std::vector<FileCounts> counts = count_declared(D, files, num_tus);
@@ -4626,6 +4645,7 @@ static uint32_t run_backend_once(
             const uint32_t vars = k[PRE_EXTERN_VAR] + k[PRE_EXTERN_TYPEOF] + k[PRE_VAR] + k[PRE_SERIAL] + k[PRE_TYPEDEF], more = few ? 4u : 1u;
             TuEnv& e = h_envs[t];
             memset(&e, 0, sizeof(e));
+            const SetTables* set = sets ? sets->of(t) : nullptr;
             // `n` and how much the table has to grow, in multiples of `step`
             auto size = [&](uint32_t table, uint32_t n, uint32_t step = 64u) { return scale.mul[table] * ((more * n + step - 1u) / step * step); };
             e.max_types       = size(TBL_TYPES, 4096u + (k[PRE_STRUCT] + vars + k[PRE_FUNC] / 4u + c.struct_tokens / 16u) * 3u / 2u);
@@ -4639,6 +4659,10 @@ static uint32_t run_backend_once(
             e.synth_cap       = size(TBL_SYNTH, 64u << 10);
             e.asm_text_cap    = size(TBL_ASM, ((flags_of[t] & CF_KERNEL_MODEL) ? 128u << 10 : 16u << 10) + c.asm_room + c.asm_room / 8u);
             e.max_cdata_items = scale.mul[TBL_SYMS] * MAX_CDATA_ITEMS_TU;
+            if (set) { // the file starts with a copy of its tables
+                e.max_types += e.num_types = set->n_types; e.max_fields += e.num_fields = set->n_fields; e.max_params += e.num_params = set->n_params;
+                e.max_syms += e.num_syms = set->n_syms; e.synth_cap += e.synth_used = set->n_synth; e.max_jobs += set->n_jobs;
+            }
             e.sym_base = (uint32_t)n_syms; e.job_base = (uint32_t)n_jobs;
             n_types += e.max_types; n_fields += e.max_fields; n_params += e.max_params; n_syms += e.max_syms; n_rodata += e.rodata_cap; n_data += e.data_cap;
             n_drelocs += e.max_data_relocs; n_synth += e.synth_cap; n_cdata += e.max_cdata_items; n_asm += e.asm_text_cap; n_jobs += e.max_jobs;
@@ -4701,6 +4725,7 @@ static uint32_t run_backend_once(
     DeclScratch* d_decl_scratches = D.decl_scratches.ensure<DeclScratch>(decl_workers);
     uint32_t     max_deferred     = files.kinds[0] + num_tus * 512u + 8192u; // and what isn't as plain
     max_deferred *= scale.mul[TBL_DECLS];
+    if (sets) max_deferred += sets->funcs;
     DeferredFuncDecl* d_deferred  = D.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
     uint32_t     max_def_structs  = files.kinds[1] + num_tus * 256u + 4096u;
     DeferredStructDef* d_def_structs = D.deferred_structs.ensure<DeferredStructDef>(max_def_structs);
@@ -4711,6 +4736,14 @@ static uint32_t run_backend_once(
     const StructReaders readers{D.struct_scratches.ensure<StructScratch>((size_t)struct_workers * StructScratch::LANES), struct_workers, d_decl_scratches, decl_workers, D.large_structs.ensure<uint32_t>(max_def_structs + 1u)};
     HIP_CHECK(hipMemsetAsync(d_fcnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     HIP_CHECK(hipMemsetAsync(d_bumps + 8, 0, sizeof(uint32_t) * 32));
+    if (sets) {
+        std::vector<uint32_t> jobs(num_tus);
+        for (uint32_t t = 0; t < num_tus; t++) jobs[t] = sets->of(t) ? sets->of(t)->n_jobs : 0u;
+        HIP_CHECK(hipMemcpy(d_fcnt, jobs.data(), sizeof(uint32_t) * num_tus, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_bumps + 9, &sets->funcs, sizeof(uint32_t), hipMemcpyHostToDevice));
+        k_set_copy<<<num_tus * SET_COPY_PARTS, 256>>>(sets->d_tables, sets->d_uses, d_envs, num_tus, d_raw_jobs, d_deferred);
+        k_set_places<<<num_tus, 256>>>(sets->d_tables, sets->d_uses, d_envs, num_tus);
+    }
 
     // The files with the most tokens first
     uint32_t* d_tu_order = nullptr;
@@ -4727,25 +4760,17 @@ static uint32_t run_backend_once(
         d_tu_order = d_tv_out;
     }
 
-    bool tr = (getenv("HIP_CC_TRACE") != nullptr);
     // Start background pinned-host alloc NOW (all Frontend + BackendPool hipMallocs are DONE -> zero lock contention!)
-    if (out.start_bg_pin) { out.start_bg_pin(); out.start_bg_pin = nullptr; }
+    if (start_bg_pin && *start_bg_pin) { (*start_bg_pin)(); *start_bg_pin = nullptr; }
     // Phase 3: LPT Work-Stealing Decl Pass (non-atomic/non-volatile!)
     if (tr) {
         double setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - be_t0).count();
         fprintf(stderr, "[TRACE] Decl start (setup=%.2fms)\n", setup_ms); fflush(stderr);
     }
     HIP_CHECK(hipEventRecord(P.ev0));
-    hipEvent_t de_cl = nullptr, de_pre = nullptr, de_3a = nullptr, de_3sf = nullptr, de_3ss = nullptr, de_3s = nullptr, de_3f = nullptr, de_3i = nullptr;
-    if (tr) {
-        HIP_CHECK(hipEventCreate(&de_cl)); HIP_CHECK(hipEventCreate(&de_pre));
-        HIP_CHECK(hipEventCreate(&de_3a));
-        HIP_CHECK(hipEventCreate(&de_3sf)); HIP_CHECK(hipEventCreate(&de_3ss));
-        HIP_CHECK(hipEventCreate(&de_3s)); HIP_CHECK(hipEventCreate(&de_3f));
-        HIP_CHECK(hipEventCreate(&de_3i));
-    }
-    if (tr) HIP_CHECK(hipEventRecord(de_cl));
-    if (tr) HIP_CHECK(hipEventRecord(de_pre));
+    if (tr) for (hipEvent_t* e : R.events()) HIP_CHECK(hipEventCreate(e));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_cl));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_pre));
     TokenStreamSoA decl_ts = ts;
     decl_ts.strings = D.long_strings.ensure<LongStrings>(1u);
     HIP_CHECK(hipMemsetAsync(&decl_ts.strings->n, 0, sizeof(uint32_t)));
@@ -4795,38 +4820,38 @@ static uint32_t run_backend_once(
         d_def_inits, d_bumps + 17, max_def_inits,
         files);
     if (files.asm_room) k_top_asm_copy<<<files.n_windows, 256>>>(ts, files, d_envs);
-    if (tr) HIP_CHECK(hipEventRecord(de_3a));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_3a));
     // Phase 3B-Struct Part 1A (FAST): 32-thread SMEM 12-field zero-divergence parser (256 thr/SM on all cores)
     k_decl_deferred_structs_fast<<<sm_cnt * 8u, 32>>>(
         ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_slow_structs, d_bumps + 19);
     // Read [9]=n_def, [10]=n_def_structs, [17]=n_def_inits, [19]=n_slow_str in ONE tiny D2H!
     uint32_t h_3a_cnts[12] = {};
     HIP_CHECK(hipMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, hipMemcpyDeviceToHost));
-    if (h_3a_cnts[0] > max_deferred) return 1u << TBL_DECLS;
+    if (h_3a_cnts[0] > max_deferred) { R.full = 1u << TBL_DECLS; return; }
     uint32_t h_n_def_pre    = (h_3a_cnts[0]  < max_deferred)    ? h_3a_cnts[0]  : max_deferred;
     uint32_t h_n_str_pre    = (h_3a_cnts[1]  < max_def_structs) ? h_3a_cnts[1]  : max_def_structs;
     uint32_t h_ni_pre       = (h_3a_cnts[8]  < max_def_inits)   ? h_3a_cnts[8]  : max_def_inits;
     uint32_t h_n_slow_str   = (h_3a_cnts[10] < max_def_structs) ? h_3a_cnts[10] : max_def_structs;
-    if (tr) HIP_CHECK(hipEventRecord(de_3sf));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_3sf));
     if (h_n_slow_str > 0u) {
         readers.start();
         k_decl_deferred_structs_slow<<<readers.groups(h_n_slow_str), StructScratch::LANES>>>(
             ts, d_def_structs, d_slow_structs, h_n_slow_str, d_bumps + 10, max_def_structs, d_bumps + 16, d_envs, readers.d_scratch, readers.d_large + 1, readers.d_large);
         readers.read_large(ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs);
     }
-    if (tr) HIP_CHECK(hipEventRecord(de_3ss));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_3ss));
     // Phase 3B-Struct Part 2: iterative SysV AMD64 layout
     uint32_t layout_passes = 0u, layout_p0_rem = 0u;
     if (h_n_str_pre > 0u) {
         uint32_t lg0 = (h_n_str_pre + 127u) / 128u;
         if (lg0 > sm_cnt * 4u) lg0 = sm_cnt * 4u;
         layout_all_deferred_structs(D, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, readers,
-                                    d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem);
+                                    d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem, R.stuck);
     }
     k_ao_size_arrays<<<num_tus * 8u, 64>>>(num_tus, d_envs);
-    if (tr) HIP_CHECK(hipEventRecord(de_3s));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_3s));
     // Phase 3B-Func is now LAZY (runs AFTER BFS on ONLY ~4% live/called functions!)
-    if (tr) HIP_CHECK(hipEventRecord(de_3f));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_3f));
     if (h_ni_pre > 0u) {
         place_noted_vars(D, ts, d_def_inits, h_ni_pre, d_envs, num_tus);
         uint32_t* d_big = D.big_inits.ensure<uint32_t>(4097u);
@@ -4871,7 +4896,321 @@ static uint32_t run_backend_once(
     HIP_CHECK(hipMemcpy(&long_strings, &decl_ts.strings->n, sizeof(uint32_t), hipMemcpyDeviceToHost));
     long_strings = std::min(long_strings, (uint32_t)LongStrings::MAX);
     if (long_strings) k_long_strings<<<long_strings, 256>>>(decl_ts, long_strings);
-    if (tr) HIP_CHECK(hipEventRecord(de_3i));
+    if (tr) HIP_CHECK(hipEventRecord(R.de_3i));
+    R.d_envs = d_envs; R.n_syms = n_syms; R.n_data = n_data; R.d_all_data = h_envs[0].data; R.d_raw_jobs = d_raw_jobs; R.d_fcnt = d_fcnt; R.d_foff = d_foff; R.d_bumps = d_bumps; R.d_deferred = d_deferred;
+    R.h_n_def_pre = h_n_def_pre; R.h_n_str_pre = h_n_str_pre; R.h_ni_pre = h_ni_pre; R.h_n_slow_str = h_n_slow_str; R.layout_passes = layout_passes; R.layout_p0_rem = layout_p0_rem;
+}
+
+template <class T> static std::vector<T> read_back(const T* d, size_t n) {
+    std::vector<T> h(n);
+    if (n) HIP_CHECK(hipMemcpy(h.data(), d, sizeof(T) * n, hipMemcpyDeviceToHost));
+    return h;
+}
+template <class T> static void write_to(T* d, const std::vector<T>& h) { if (!h.empty()) HIP_CHECK(hipMemcpy(d, h.data(), sizeof(T) * h.size(), hipMemcpyHostToDevice)); }
+
+// What the CPU needs to choose sets for a batch.
+static SetBatch read_batch(BackendPool& D, const TokenStreamSoA& ts, const SegItems& segs, uint32_t num_tus, const std::vector<uint32_t>& flags_of) {
+    const SharedText& st = ts.shared;
+    const uint32_t cores = (uint32_t)gpu_dev_info().sm_count;
+    auto groups = [&](uint32_t n) { return std::max(1u, std::min(cores * 16u, (n + 255u) / 256u)); };
+    constexpr uint32_t MOST_PRAGMAS = 65536u;
+    SetBatch B;
+    B.num_tus = num_tus; B.n_segs = st.n_segs; B.flags = flags_of;
+    uint32_t* d = D.set_batch.ensure<uint32_t>(1u + (size_t)st.n_segs * 2u + MOST_PRAGMAS * 3u);
+    SetPragma* d_pragmas = (SetPragma*)(d + 1 + st.n_segs * 2u);
+    HIP_CHECK(hipMemsetAsync(d, 0, sizeof(uint32_t)));
+    k_seg_places<<<groups(st.n_segs), 256>>>(st, d + 1, d + 1 + st.n_segs);
+    if (segs.n) k_list_pragmas<<<groups(segs.n), 256>>>(ts, segs.d_items, segs.n, d_pragmas, MOST_PRAGMAS, d);
+    const std::vector<uint32_t> h = read_back(d, 1u + (size_t)st.n_segs * 2u);
+    B.tok.assign(h.begin() + 1, h.begin() + 1 + st.n_segs); B.count.assign(h.begin() + 1 + st.n_segs, h.end());
+    B.tu_segs = read_back(st.d_tu_segs, num_tus + 1u); B.uses = read_back(st.d_segs, st.n_uses); B.text = read_back(st.d_text, st.n_segs);
+    B.names.resize(st.n_segs);
+    HIP_CHECK(hipMemcpy(B.names.data(), st.d_names, sizeof(SegName) * st.n_segs, hipMemcpyDeviceToHost));
+    if (h[0] > MOST_PRAGMAS) { B.packed.assign(B.uses.size(), 1u); return B; } // no sets
+    B.pragmas = read_back(d_pragmas, h[0]);
+    B.find_packed();
+    return B;
+}
+
+// Declares the drafts like files, and keeps the tables of those that are fine. Returns how many.
+static uint32_t declare_sets(BackendPool& D, const TokenStreamSoA& ts, const SegItems& segs, const SetBatch& B, const std::vector<SetDraft>& drafts, bool tr) {
+    BackendPool& P = g_sets_pool;
+    P.init_events();
+    const uint32_t n = (uint32_t)drafts.size();
+    std::vector<uint32_t> tu_segs{0u}, uses, flags;
+    std::vector<uint32_t> base((size_t)n * B.n_segs, 0u);
+    std::vector<TuDesc> tus(n);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t at = 0u;
+        for (uint32_t s : drafts[i].segs) {
+            uses.push_back(s);
+            base[(size_t)i * B.n_segs + s] = at;
+            at += (s + 1u < B.n_segs ? B.text[s + 1u] : ts.src_size) - B.text[s];
+        }
+        tu_segs.push_back((uint32_t)uses.size());
+        flags.push_back(drafts[i].flags);
+        memset(&tus[i], 0, sizeof(TuDesc));
+        tus[i].tu_id = i; tus[i].tok_count = (uint32_t)drafts[i].tokens;
+    }
+    TokenStreamSoA text = ts;
+    uint32_t* d_lists = P.set_lists.ensure<uint32_t>(tu_segs.size() + uses.size() + base.size());
+    text.shared.d_tu_segs = d_lists; text.shared.d_segs = d_lists + tu_segs.size(); text.shared.d_base = d_lists + tu_segs.size() + uses.size();
+    text.shared.n_uses = (uint32_t)uses.size();
+    write_to(text.shared.d_tu_segs, tu_segs); write_to(text.shared.d_segs, uses); write_to(text.shared.d_base, base);
+    TuDesc* d_tus = P.set_batch.ensure<TuDesc>(n);
+    write_to(d_tus, tus);
+    const FileItems files = list_declarations(D, text.shared, segs, n);
+    Declared R;
+    std::vector<TuEnv> envs;
+    for (TableScale scale;;) {
+        R = Declared{};
+        declare_files(R, P, D, text, files, nullptr, d_tus, n, flags, scale, nullptr, false);
+        uint32_t full = R.full;
+        if (!full) {
+            envs = read_back(R.d_envs, n);
+            for (const TuEnv& e : envs) { full |= tu_full_tables(e); tu_table_needs(e, scale.need); }
+        }
+        if (!full) break;
+        if (scale.grow(full)) return 0u;
+        scale.trace("new sets", full);
+        list_declarations(D, text.shared, segs, n); // the lists were used up
+    }
+    const std::vector<uint32_t> n_jobs = read_back(R.d_fcnt, n);
+    uint32_t made = 0u;
+    for (uint32_t i = 0; i < n; i++) {
+        const TuEnv& e = envs[i];
+        auto give_up = [&](const char* why) { if (tr) fprintf(stderr, "[TRACE] set %u of %u segments can't be used: %s\n", i, (uint32_t)drafts[i].segs.size(), why); };
+        if (R.stuck) { give_up("the size of a type is missing"); continue; }
+        if (e.init_error_len || e.init_error_code) { give_up("an error"); continue; }
+        if (e.rodata_size || e.data_size || e.bss_size || e.num_data_relocs || e.num_custom_secs || e.num_cdata_items || e.asm_text_used || e.num_top_asms || e.has_real_asm) { give_up("it has data"); continue; }
+        std::vector<TypeRec>  types = read_back(e.types, e.num_types);
+        std::vector<FieldRec> fields = read_back(e.fields, e.num_fields);
+        std::vector<FuncParamRec> params = read_back(e.params, e.num_params);
+        std::vector<SymRec>   syms = read_back(e.syms, e.num_syms);
+        std::vector<FuncJob>  jobs = read_back(R.d_raw_jobs + e.job_base, n_jobs[i]);
+        std::vector<char>     synth = read_back(e.synth_names, e.synth_used);
+        const std::vector<int32_t> sym_hash = read_back(e.sym_hash, TU_SYM_HASH_CAP), tag_hash = read_back(e.tag_hash, TU_SYM_HASH_CAP);
+        const std::vector<DeferredFuncDecl> all_funcs = read_back(R.d_deferred, R.h_n_def_pre);
+        // A member whose type has no size has got one of 0. In a file, the type may be complete
+        bool sizes = true;
+        std::string where;
+        for (TypeRec& t : types) if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
+            t.base = 0u; // was the number of its DeferredStructDef
+            for (uint32_t k = 0; k < t.members_count && t.is_complete; k++) {
+                uint32_t of = fields[t.members_start + k].type_id;
+                while (types[of].kind == TY_ARRAY) of = types[of].base;
+                if ((types[of].kind != TY_STRUCT && types[of].kind != TY_UNION) || types[of].is_complete) continue;
+                const FieldRec& f = fields[t.members_start + k];
+                if (sizes && tr && f.name_len && !(f.name_off & 0x80000000u)) { const std::vector<char> name = read_back(ts.d_src + f.name_off - 40u, f.name_len + 60u); where = "the size of a member is missing: " + std::string(name.begin(), name.end()); }
+                sizes = false;
+            }
+        }
+        if (!sizes) { give_up(where.c_str()); continue; }
+        std::vector<DeferredFuncDecl> funcs;
+        for (SymRec& s : syms) if (s.kind == SYM_FUNC && s.type_id == UINT32_MAX) {
+            funcs.push_back(all_funcs[(size_t)s.val]);
+            s.val = (int64_t)funcs.size() - 1;
+        }
+        std::vector<SetPlace> typedefs;
+        if (!drafts[i].typedefs.empty()) {
+            std::unordered_map<uint64_t, uint32_t> sid;
+            for (uint32_t k = 0; k < syms.size(); k++) if (syms[k].kind == SYM_TYPEDEF && syms[k].name_len) sid.emplace(syms[k].name_hash, k);
+            for (const auto& [name, off] : drafts[i].typedefs) if (const auto it = sid.find(name); it != sid.end()) typedefs.push_back({it->second, off});
+        }
+        // All in one piece
+        std::unique_ptr<DeclSet> set(new DeclSet);
+        SetTables& T = set->tables;
+        T.n_types = e.num_types; T.n_fields = e.num_fields; T.n_params = e.num_params; T.n_syms = e.num_syms; T.n_synth = e.synth_used; T.n_jobs = n_jobs[i]; T.n_funcs = (uint32_t)funcs.size(); T.n_places = (uint32_t)typedefs.size();
+        std::vector<uint32_t> order = drafts[i].segs; // by their places
+        std::sort(order.begin(), order.end());
+        std::vector<uint32_t> places;
+        for (uint32_t s : order) places.push_back(B.text[s]);
+        for (uint32_t s : order) places.push_back(B.tok[s]);
+        uint32_t slots = 64u;
+        while (slots < drafts[i].open.size() * 2u) slots *= 2u;
+        std::vector<uint64_t> open(slots, 0u);
+        for (uint64_t key : drafts[i].open) { uint32_t s = (uint32_t)key & (slots - 1u); while (open[s]) s = (s + 1u) & (slots - 1u); open[s] = key; }
+        const size_t tables = T.place(nullptr);
+        set->size = tables + sizeof(uint64_t) * open.size() + sizeof(uint32_t) * places.size();
+        HIP_CHECK(gpu_malloc(&set->memory, set->size));
+        T.place(set->memory);
+        write_to(T.types, types); write_to(T.fields, fields); write_to(T.params, params); write_to(T.syms, syms); write_to(T.sym_hash, sym_hash); write_to(T.tag_hash, tag_hash);
+        write_to(T.synth, synth); write_to(T.jobs, jobs); write_to(T.funcs, funcs); write_to(T.places, typedefs);
+        uint64_t* d_open = (uint64_t*)(set->memory + tables);
+        write_to(d_open, open);
+        set->open = {d_open, slots - 1u};
+        set->d_old_text = (uint32_t*)(d_open + slots); set->d_old_tok = set->d_old_text + order.size();
+        write_to(set->d_old_text, places);
+        set->flags = drafts[i].flags; set->tokens = drafts[i].tokens; set->data_align = e.data_align;
+        for (uint32_t s : order) {
+            const uint32_t number = g_decl_sets.known.emplace(B.names[s], (uint32_t)g_decl_sets.known.size()).first->second;
+            set->segs.push_back(number);
+            if (set->bits.size() <= number / 64u) set->bits.resize(number / 64u + 1u, 0u);
+            set->bits[number / 64u] |= 1ull << (number % 64u);
+        }
+        if (tr) fprintf(stderr, "[TRACE] new set: %zu segments, %llu tokens, %u symbols, %u types, %u functions, %zu open names, %.1f MB\n", order.size(), (unsigned long long)set->tokens, T.n_syms, T.n_types, T.n_funcs, drafts[i].open.size(), (double)set->size / 1e6);
+        g_decl_sets.add(std::move(set));
+        made++;
+    }
+    return made;
+}
+// Makes sets from what the files of a batch have in common.
+static uint32_t make_sets(BackendPool& D, const TokenStreamSoA& ts, const SegItems& segs, const SetBatch& B, bool tr) {
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    const uint32_t cores = (uint32_t)gpu_dev_info().sm_count;
+    SetPlanner plan(B);
+    uint32_t* d_seg_items = D.set_lists.ensure<uint32_t>(B.n_segs + 1u);
+    k_seg_items<<<std::max(1u, std::min(cores * 16u, (B.n_segs + 256u) / 256u)), 256>>>(segs.d_seg_parts, segs.d_first, B.n_segs, d_seg_items);
+    plan.seg_items = read_back(d_seg_items, B.n_segs + 1u);
+    SetItemName* d_names = D.set_tables.ensure<SetItemName>(segs.n + 1u);
+    if (segs.n) k_item_names<<<std::max(1u, std::min(cores * 16u, (segs.n + 255u) / 256u)), 256>>>(ts, segs.d_items, segs.n, d_names);
+    plan.item_names = read_back(d_names, segs.n); plan.items = read_back(segs.d_items, segs.n);
+    plan.kind = read_back(ts.d_kind, ts.total_tokens); plan.val = read_back(ts.d_val, ts.total_tokens);
+    std::vector<uint8_t> refused(B.n_segs, 0u);
+    for (uint32_t s = 0; s < B.n_segs; s++) refused[s] = g_decl_sets.refused.count(B.names[s]) ? 1u : 0u;
+    std::map<uint32_t, std::vector<uint32_t>> files; // by their options
+    for (uint32_t t = 0; t < B.num_tus; t++) files[B.flags[t]].push_back(t);
+    std::vector<SetDraft> drafts;
+    for (const auto& f : files) if (f.second.size() > 1u) for (SetDraft& d : plan.plan(f.second, refused)) drafts.push_back(std::move(d));
+    for (uint32_t s = 0; s < B.n_segs; s++) if (!plan.can_be_part(s)) g_decl_sets.refused.emplace(B.names[s], (uint8_t)1);
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    const uint32_t made = drafts.empty() ? 0u : declare_sets(D, ts, segs, B, drafts, tr);
+    const auto t2 = std::chrono::high_resolution_clock::now();
+    if (tr) fprintf(stderr, "[TRACE] %u new sets of declarations: %.1f ms to choose them, %.1f ms to declare them\n", made, std::chrono::duration<double, std::milli>(t1 - t0).count(), std::chrono::duration<double, std::milli>(t2 - t1).count());
+    return made;
+}
+
+// Lists what the files declare, apart from what is in the sets that they start with.
+static FileItems prepare_files(BackendPool& D, const TokenStreamSoA& ts, uint32_t num_tus, const std::vector<uint32_t>& flags_of, SetsInUse& use, bool with_sets, bool tr) {
+    const SegItems segs = find_declarations(D, ts);
+    DeclSets& S = g_decl_sets;
+    if (!with_sets || (S.sets.empty() && num_tus < 4u) || !ts.shared.n_segs || getenv("HIP_CC_NO_SETS") || getenv("HIP_CC_IN_ORDER")) return list_declarations(D, ts.shared, segs, num_tus);
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    const SetBatch B = read_batch(D, ts, segs, num_tus, flags_of);
+    S.clock++;
+    std::vector<std::vector<const DeclSet*>> denied(num_tus);
+    DeclSets::Choice c = S.choose(B, denied);
+    if (S.wait) S.wait--;
+    else if (S.lacks(B, c)) {
+        make_sets(D, ts, segs, B, tr);
+        c = S.choose(B, denied);
+        if (S.lacks(B, c)) { S.wait = S.patience; S.patience = std::min(S.patience * 2u, 16u); } else S.patience = 1u;
+    }
+    SharedText rest = ts.shared;
+    FileItems files;
+    uint32_t conflicts = 0u;
+    while (true) {
+        if (c.sets.empty()) {
+            use = {};
+            if (tr) fprintf(stderr, "[TRACE] no sets for this batch; %.0f %% of its tokens are in several files. %u conflicts\n", 100.0 * (double)c.could / (double)c.all, conflicts);
+            return list_declarations(D, ts.shared, segs, num_tus);
+        }
+        std::vector<uint32_t> tu_segs{0u}, uses;
+        std::vector<uint32_t> part_of(B.n_segs, UINT32_MAX); // of the sets of the last file
+        use.uses.assign(num_tus, SetUse{UINT32_MAX, 0u});
+        use.funcs = 0u;
+        std::vector<std::vector<uint32_t>> here(c.sets.size()); // the segments of each set in this batch
+        for (size_t i = 0; i < c.sets.size(); i++) for (uint32_t k : c.sets[i]->segs) here[i].push_back(c.here[k]);
+        for (uint32_t t = 0; t < num_tus; t++) {
+            const uint32_t set = c.of_file[t];
+            if (set != UINT32_MAX) {
+                for (uint32_t s : here[set]) part_of[s] = t;
+                use.uses[t] = {set, use.funcs};
+                use.funcs += c.sets[set]->tables.n_funcs;
+            }
+            for (uint32_t k = B.tu_segs[t]; k < B.tu_segs[t + 1u]; k++) if (part_of[B.uses[k]] != t) uses.push_back(B.uses[k]);
+            tu_segs.push_back((uint32_t)uses.size());
+        }
+        uint32_t* d_lists = D.set_lists.ensure<uint32_t>(tu_segs.size() + uses.size() + 1u);
+        rest.d_tu_segs = d_lists; rest.d_segs = d_lists + tu_segs.size(); rest.n_uses = (uint32_t)uses.size();
+        write_to(rest.d_tu_segs, tu_segs); write_to(rest.d_segs, uses);
+        files = list_declarations(D, rest, segs, num_tus);
+
+        const size_t n = c.sets.size();
+        std::vector<SetOpenNames> open;
+        for (const DeclSet* s : c.sets) open.push_back(s->open);
+        char* d = D.set_tables.ensure<char>(sizeof(SetOpenNames) * n + sizeof(SetTables) * n + (sizeof(SetUse) + sizeof(uint32_t)) * num_tus + 64u);
+        SetOpenNames* d_open = (SetOpenNames*)d;
+        use.d_tables = (SetTables*)(d_open + n); use.d_uses = (SetUse*)(use.d_tables + n);
+        uint32_t* d_bad = (uint32_t*)(use.d_uses + num_tus);
+        write_to(d_open, open); write_to(use.d_uses, use.uses);
+        HIP_CHECK(hipMemsetAsync(d_bad, 0, sizeof(uint32_t) * num_tus));
+        if (files.n_windows) k_set_conflicts<<<std::min(files.n_windows, (uint32_t)gpu_dev_info().sm_count * 8u), PRE_WINDOW>>>(ts, files, use.d_uses, d_open, d_bad);
+        const std::vector<uint32_t> bad = read_back(d_bad, num_tus);
+        uint32_t found = 0u;
+        for (uint32_t t = 0; t < num_tus; t++) if (bad[t]) { denied[t].push_back(c.sets[c.of_file[t]]); found++; }
+        if (found) { conflicts += found; c = S.choose(B, denied); continue; }
+
+        // The tables of the sets, with their places in this batch
+        size_t room = 0, places = 0;
+        for (const DeclSet* s : c.sets) { SetTables x = s->tables; room += x.place(nullptr); places += s->segs.size(); }
+        char* d_moved = D.set_moved.ensure<char>(room + sizeof(uint32_t) * 2u * places);
+        uint32_t* d_places = (uint32_t*)(d_moved + room);
+        std::vector<uint32_t> all_places;
+        for (size_t i = 0; i < n; i++) { for (uint32_t s : here[i]) all_places.push_back(B.text[s]); for (uint32_t s : here[i]) all_places.push_back(B.tok[s]); }
+        write_to(d_places, all_places);
+        use.tables.clear();
+        for (size_t i = 0; i < n; i++) {
+            const DeclSet& s = *c.sets[i];
+            SetTables x = s.tables;
+            d_moved += x.place(d_moved);
+            const uint32_t k = (uint32_t)s.segs.size(), most = std::max({x.n_syms, x.n_funcs, x.n_types, x.n_fields, x.n_params, x.n_jobs});
+            k_set_move<<<std::max(1u, std::min((uint32_t)gpu_dev_info().sm_count * 4u, most / 256u)), 256>>>(s.tables, x, SetMoves{s.d_old_text, s.d_old_tok, d_places, d_places + k, k});
+            d_places += 2u * k;
+            use.tables.push_back(x);
+        }
+        write_to(use.d_tables, use.tables);
+        break;
+    }
+    if (tr) {
+        uint32_t with = 0u;
+        for (const SetUse& u : use.uses) with += u.set != UINT32_MAX;
+        fprintf(stderr, "[TRACE] sets: %u of %u files start with one of %zu, which has %.0f %% of all tokens; at most %.0f %% are in several files. %u conflicts, %.2f ms\n", with, num_tus, c.sets.size(), 100.0 * (double)c.covered / (double)c.all, 100.0 * (double)c.could / (double)c.all, conflicts, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
+    }
+    return files;
+}
+
+static uint32_t run_backend_once(
+    std::function<uint32_t()>& functions, BackendPool& P,
+    const TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    CompileProfile& prof,
+    CompiledObjResult& out,
+    const std::vector<uint32_t>& flags_of, // each file
+    TableScale& scale, bool first,
+    bool& with_sets) // may it use sets of declarations? And did it?
+{
+    uint32_t compile_flags = 0u; // that any file has
+    for (uint32_t f : flags_of) compile_flags |= f;
+    const StackLimit stack(scale.mul[TBL_STACK]);
+    P.init_events();
+
+    BackendPool& D = g_declarations_pool; // for what is not needed after this half
+    static ScaleMemory sizes;
+    static std::mutex sizes_lock;
+    const uint32_t kind = compile_flags * 2u + (num_tus <= 8u ? 1u : 0u);
+    if (first) {
+        std::lock_guard<std::mutex> lk(sizes_lock);
+        scale = sizes.start(kind, num_tus);
+    }
+    Declared R;
+    SetsInUse sets;
+    bool tr = (getenv("HIP_CC_TRACE") != nullptr);
+    const FileItems files = prepare_files(D, ts, num_tus, flags_of, sets, with_sets, tr);
+    with_sets = sets.d_uses != nullptr;
+    declare_files(R, P, D, ts, files, sets.d_uses ? &sets : nullptr, d_tus, num_tus, flags_of, scale, &out.start_bg_pin, tr);
+    if (R.full) return R.full;
+    std::vector<TuEnv>& h_envs = R.h_envs;
+    TuEnv* const d_envs = R.d_envs;
+    uint32_t *const d_fcnt = R.d_fcnt, *const d_foff = R.d_foff, *const d_bumps = R.d_bumps;
+    FuncJob* const d_raw_jobs = R.d_raw_jobs;
+    DeferredFuncDecl* const d_deferred = R.d_deferred;
+    uint8_t* const d_all_data = R.d_all_data;
+    const uint64_t n_syms = R.n_syms, n_data = R.n_data;
+    const uint32_t h_n_def_pre = R.h_n_def_pre, h_n_str_pre = R.h_n_str_pre, h_ni_pre = R.h_ni_pre, h_n_slow_str = R.h_n_slow_str, layout_passes = R.layout_passes, layout_p0_rem = R.layout_p0_rem;
+    const uint32_t sm_cnt = (uint32_t)gpu_dev_info().sm_count;
+    const auto [de_cl, de_pre, de_3a, de_3sf, de_3ss, de_3s, de_3f, de_3i] = std::tie(R.de_cl, R.de_pre, R.de_3a, R.de_3sf, R.de_3ss, R.de_3s, R.de_3f, R.de_3i);
+    float fms = 0;
     if (out.may_set_aside) {
         HIP_CHECK(hipMemcpy(h_envs.data(), d_envs, sizeof(TuEnv) * num_tus, hipMemcpyDeviceToHost));
         std::vector<uint32_t> aside;
@@ -6044,6 +6383,7 @@ struct BackendRun {
     int slot;
     TableScale scale;
     std::function<uint32_t()> functions; // none after an error
+    bool can_use_sets = true, with_sets = false; // sets of declarations; the last try did
 
     // false: no table can grow any more
     bool grow(uint32_t full) {
@@ -6059,7 +6399,7 @@ struct BackendRun {
         uint32_t full;
         do {
             functions = nullptr;
-            full = run_backend_once(functions, g_backend_pools[slot], ts, d_tus, num_tus, prof, out, compile_flags, scale, first);
+            full = run_backend_once(functions, g_backend_pools[slot], ts, d_tus, num_tus, prof, out, compile_flags, scale, first, with_sets = can_use_sets);
             if (!full) return;
             first = false;
         } while (grow(full));
@@ -6069,7 +6409,7 @@ struct BackendRun {
 
 std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
                                               const std::vector<uint32_t>& compile_flags, int slot) {
-    std::shared_ptr<BackendRun> run(new BackendRun{ts, d_tus, num_tus, prof, out, compile_flags, slot, {}, nullptr});
+    std::shared_ptr<BackendRun> run(new BackendRun{ts, d_tus, num_tus, prof, out, compile_flags, slot, {}, nullptr, true, false});
     run->declarations(true);
     return run;
 }
@@ -6078,6 +6418,13 @@ void gpu_finish_backend(BackendRun& run, bool own_thread) {
     const std::function<void()> work = [&] {
         while (run.functions) {
             const uint32_t full = run.functions();
+            if (!full && !run.out.error.empty() && run.with_sets) { // it should be the same without sets. To be sure that the mistake is in the program
+                if (getenv("HIP_CC_TRACE")) fprintf(stderr, "[TRACE] compiled again without sets: %s\n", run.out.error.c_str());
+                run.out.error.clear();
+                run.can_use_sets = false;
+                run.declarations(false);
+                continue;
+            }
             if (!full || !run.grow(full)) break;
             run.declarations(false); // which the functions have added to
         }

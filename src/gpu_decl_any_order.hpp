@@ -188,7 +188,7 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
         if (i < i_n) {
             const PreDeclItem it = r.items[r.base[chunk] + i];
             const uint32_t kind = it.meta >> 24, sub = it.meta >> 16 & 0xFFu;
-            // Calls f(number, what) for each other declaration of the name k of this item. False if a shared header has the name.
+            // Calls f(number, what) for each other declaration of the name k of this item. False if the file has it from a set, see gpu_decl_sets.hpp.
             auto others = [&](uint32_t k, auto&& f) {
                 const uint32_t me = n * 2u + k, tok = r.names[me].tok;
                 const uint64_t h = __ldg(ts.d_val + tok);
@@ -233,6 +233,13 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
                         if (rank(w) < rank(best_what) || (rank(w) == rank(best_what) && e < best)) { best = e; best_what = w; }
                     }) && same && values <= 1u && special == ((best_what & AO_SPECIAL) != 0u) && (rank(best_what) < 2u || externs == 1u || alike);
                     mine = best == me;
+                }
+                if (!good && env.num_syms && (kind == PRE_TYPEDEF || kind == PRE_STRUCT || kind == PRE_ENUM)) { // from a set, whose own declaration can come later
+                    const uint64_t h = __ldg(ts.d_val + name);
+                    const uint32_t off = __ldg(ts.d_off + name), len = __ldg(ts.d_len + name);
+                    int32_t s = env.sym_hash[(uint32_t)(h & (TU_SYM_HASH_CAP - 1u))];
+                    while (s >= 0 && !(env.syms[s].name_hash == h && env.syms[s].name_len == len && dev_streq(tu_str_ptr(env, ts.d_src, env.syms[s].name_off), len, ts.d_src + off, len))) s = env.syms[s].next_hash;
+                    if (s >= 0 && env.syms[s].kind == SYM_TYPEDEF) tu_note_place(r.envs[g], (uint32_t)s, off);
                 }
                 if (good && kind == PRE_ENUM) flags |= AO_NAME;
                 else if (good) flags |= !mine ? AO_DONE : kind == PRE_VAR ? AO_NAME | AO_REST : AO_NAME | AO_TRY;

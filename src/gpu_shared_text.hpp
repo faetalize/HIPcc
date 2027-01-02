@@ -180,6 +180,17 @@ __global__ void k_st_select(const uint32_t* __restrict__ d_cids, const uint32_t*
     }
 }
 
+// SharedText::d_names
+__global__ void k_st_name(const uint32_t* __restrict__ d_same, const StChunk* __restrict__ d_info, const uint32_t* __restrict__ d_cids, const uint32_t* __restrict__ d_first, const uint32_t* __restrict__ d_rep,
+                          const uint32_t* __restrict__ d_id, uint32_t n, uint64_t* __restrict__ d_names) {
+    for (uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) {
+        if (d_rep[k] != k) continue;
+        uint64_t h[2] = {1u, 2u};
+        for (uint32_t i = d_first[k]; i < d_first[k + 1u]; i++) for (uint32_t j = 0u; j < 2u; j++) h[j] = st_mix(h[j], d_info[d_same[d_cids[i]]].hash[j]);
+        d_names[d_id[k] * 2u] = h[0]; d_names[d_id[k] * 2u + 1u] = h[1];
+    }
+}
+
 __global__ void k_st_keep(const uint32_t* __restrict__ d_kept, uint32_t n, uint32_t* __restrict__ d_len) {
     for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < n; c += gridDim.x * blockDim.x) if (!d_kept[c]) d_len[c] = 0u;
 }
@@ -220,8 +231,8 @@ __global__ void k_st_bases(const uint32_t* __restrict__ d_tu_segs, const uint32_
 }
 
 struct StBufs {
-    PpDevBuf keys, first, same, list, info, mark, at, cids, depth, before, strict, cut, num, seg_first, tu_segs, hash, slots, keys2, slots2, rep, ids, segs, seg_chunk, kept, text, part, base, desc, counts;
-    void release() { for (PpDevBuf* b : {&keys, &first, &same, &list, &info, &mark, &at, &cids, &depth, &before, &strict, &cut, &num, &seg_first, &tu_segs, &hash, &slots, &keys2, &slots2, &rep, &ids, &segs, &seg_chunk, &kept, &text, &part, &base, &desc, &counts}) b->release(); }
+    PpDevBuf keys, first, same, list, info, mark, at, cids, depth, before, strict, cut, num, seg_first, tu_segs, hash, slots, keys2, slots2, rep, ids, segs, seg_chunk, kept, text, part, base, desc, counts, names;
+    void release() { for (PpDevBuf* b : {&keys, &first, &same, &list, &info, &mark, &at, &cids, &depth, &before, &strict, &cut, &num, &seg_first, &tu_segs, &hash, &slots, &keys2, &slots2, &rep, &ids, &segs, &seg_chunk, &kept, &text, &part, &base, &desc, &counts, &names}) b->release(); }
 };
 
 template <class T>
@@ -311,6 +322,8 @@ static uint32_t share_text(StBufs& B, PpDevBuf& tmp, const StSources& src, const
     out.d_segs = B.segs.ensure<uint32_t>(uses + 1u);
     HIP_CHECK(hipMemsetAsync(d_kept, 0, sizeof(uint32_t) * (n + 1u)));
     if (uses) k_st_select<<<groups(uses), 256>>>(d_cids, d_first, d_rep, d_ids, uses, d_len, d_kept, out.d_segs, d_seg_chunk);
+    out.d_names = B.names.ensure<uint64_t>(segs * 2u + 2u);
+    if (uses) k_st_name<<<groups(uses), 256>>>(d_same, d_info, d_cids, d_first, d_rep, d_ids, uses, out.d_names);
     st_sums(tmp, d_kept, d_off, n + 1u);
     if (n) k_st_keep<<<groups(n), 256>>>(d_kept, n, d_len);
     const uint32_t size = st_get(d_off + n);

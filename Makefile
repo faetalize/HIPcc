@@ -74,6 +74,8 @@ test: all
 	@echo "==> Running regression programs..."
 	./scripts/smoke.sh
 	./scripts/regress.sh
+	@echo "==> Running tests of shared declarations..."
+	./scripts/sets_test.py
 	@echo "==> Running preprocessor and lexer tests..."
 	./scripts/frontend_test.py
 	@echo "==> Running linker tests..."

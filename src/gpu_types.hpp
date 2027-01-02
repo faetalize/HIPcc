@@ -717,6 +717,17 @@ __device__ __forceinline__ int32_t tu_find_sym_ro(
     return -1;
 }
 
+// A typedef can be declared several times. Its first place in the file counts for tu_declared_later(): notes one more, at `off`.
+__device__ inline void tu_note_place(TuEnv& env, uint32_t sid, uint32_t off) {
+    uint32_t* at = &env.syms[sid].name_off;
+    const uint32_t place = tu_place_in_file(env, off);
+    for (uint32_t old = *(volatile uint32_t*)at; old < 0x80000000u && place < tu_place_in_file(env, old);) {
+        const uint32_t now = atomicCAS(at, old, off);
+        if (now == old) return;
+        old = now;
+    }
+}
+
 __device__ __forceinline__ void tu_hot_update_sym(
     TuEnv& env, uint64_t h, uint32_t len, int32_t sid, uint8_t kind, uint32_t tid)
 {
