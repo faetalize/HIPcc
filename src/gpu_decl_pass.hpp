@@ -2789,7 +2789,8 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     }
 
     FuncParamRec fp[8];
-    uint32_t np = 0u;
+    uint32_t np = 0u, pstart = 0u, room = 0u; // room: with more than 8 parameters, how many places all of them have got in env.params
+    auto take_params = [&](uint32_t n) { return env.single_threaded ? (env.num_params += n, env.num_params - n) : atomicAdd(&env.num_params, n); };
     bool variadic = false, no_params = false;
     if (p < end_p && __ldg(kinds + p) == TK_RPAREN) {
         p++;
@@ -2803,7 +2804,14 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                 if (p < end_p && __ldg(kinds + p) == TK_RPAREN) { p++; break; }
                 return false;
             }
-            if (np >= 8u) return false;
+            if (np == 8u && !room) {
+                room = 9u;
+                int depth = 0;
+                for (uint32_t q = p; q < end_p && depth >= 0; q++) { const uint8_t k = __ldg(kinds + q); depth += (k == TK_LPAREN) - (k == TK_RPAREN); room += depth == 0 && k == TK_COMMA; }
+                pstart = take_params(room);
+                for (uint32_t k = 0u; k < 8u; k++) if (pstart + k < env.max_params) env.params[pstart + k] = fp[k];
+            }
+            if (room && np >= room) return false;
             bool hv = false, hb = false, hc = false, hs = false, hi = false, hf = false, hd = false, hsg = false, hu = false;
             int lc = 0;
             uint32_t ctid = UINT32_MAX;
@@ -2911,17 +2919,17 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                 pr.name_off  = __ldg(ts.d_off + pnt);
                 pr.name_len  = __ldg(ts.d_len + pnt);
             }
-            fp[np++] = pr;
+            if (np < 8u) fp[np] = pr;
+            else if (pstart + np < env.max_params) env.params[pstart + np] = pr;
+            np++;
             if (ek == TK_COMMA) { p++; continue; }
             p++; // consume ')'
             break;
         }
     }
 
-    uint32_t pstart = 0u;
-    if (np > 0u) {
-        pstart = env.single_threaded ? (env.num_params += np, env.num_params - np)
-                                     : atomicAdd(&env.num_params, np);
+    if (np > 0u && !room) {
+        pstart = take_params(np);
         for (uint32_t k = 0u; k < np; k++) {
             if (pstart + k < env.max_params) env.params[pstart + k] = fp[k];
         }
@@ -9490,6 +9498,24 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                         continue;
                     }
                 }
+            }
+        }
+
+        // 4b3. The same with more than 32 tokens: a function pointer with many parameters
+        if (fk == TK_TYPEDEF) {
+            uint32_t semi_p = 0u;
+            for (uint32_t from = cur_pos + 1u; from < chunk_e && from < cur_pos + 1024u; from += 32u) {
+                const uint8_t k = from + lane < chunk_e ? __ldg(kinds + from + lane) : (uint8_t)TK_EOF;
+                const uint32_t ends = __ballot_sync(0xFFFFFFFFu, k == TK_SEMI || k == TK_EOF || k == TK_LBRACE || k == TK_ASSIGN || k == TK_ASM || k == TK_ATTRIBUTE || k == TK_ALIGNAS || k == TK_TYPEOF);
+                if (!ends) continue;
+                const uint32_t at = from + (uint32_t)__ffs((int)ends) - 1u;
+                if (at > cur_pos + 32u && at < chunk_e && __ldg(kinds + at) == TK_SEMI && __ldg(kinds + at - 1u) == TK_RPAREN) semi_p = at;
+                break;
+            }
+            if (semi_p != 0u) {
+                if (lane == 0) out_items[n_out++] = { cur_pos, semi_p, 0u, 0u, ((uint32_t)PRE_TYPEDEF << 24), semi_p + 1u };
+                cur_pos = semi_p + 1u;
+                continue;
             }
         }
 
