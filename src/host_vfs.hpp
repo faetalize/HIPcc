@@ -254,7 +254,7 @@ struct PersistentVfsSlab {
         size_t need = bytes + 1024;
         if (need > cap) {
             if (d_base) HIP_CHECK(gpu_free(d_base));
-            size_t alloc_sz = (need < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : (need + (need >> 2));
+            size_t alloc_sz = std::max<size_t>(need + (need >> 2), 16ULL * 1024 * 1024);
             HIP_CHECK(gpu_malloc(&d_base, alloc_sz));
             cap = alloc_sz;
         }

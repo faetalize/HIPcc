@@ -78,6 +78,9 @@ test: all
 	./scripts/sets_test.py
 	@echo "==> Running preprocessor and lexer tests..."
 	./scripts/frontend_test.py
+	./scripts/fuzz_headers.py 1 10
+	@echo "==> Running tests of the daemon..."
+	./scripts/daemon_test.py
 	@echo "==> Running linker tests..."
 	./scripts/linker_test.sh build/hip-ld
 	@echo "==> All test suites passed!"

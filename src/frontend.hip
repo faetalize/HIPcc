@@ -63,6 +63,9 @@ void gpu_frontend_invalidate_pp_cache() {
     pp_invalidate_cache();
 }
 
+void gpu_frontend_use_headers(int which) { pp_use_headers(which); }
+void gpu_frontend_release_headers() { g_pp_cache.release_headers(); }
+
 void gpu_frontend_release_cache() {
     pp_release_cache();
     lex_release_cache();

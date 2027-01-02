@@ -377,8 +377,12 @@ static int cli_answer(const CliOpts& opt) {
 // ============================================================
 struct DaemonState {
     DaemonVfsCache    vfs_cache;
-    PersistentVfsSlab vfs_slab;
-    DaemonVfsSnapshot vfs_snap;
+    // The files of the last commands, and everything that the preprocessor knows about them. Each of the calls for a program with a
+    // few sets of options then finds what the last build has left.
+    struct Headers { PersistentVfsSlab slab; DaemonVfsSnapshot snap; uint64_t used = 0; };
+    Headers  headers[4];
+    int      headers_now = 0;
+    uint64_t clock = 0;
     TokenStreamSoA    ts[3] = {}; // of the batches in the front end and in the two halves of the back end
     TuDesc*           d_tus = nullptr;
     size_t            d_tus_cap = 0;
@@ -433,7 +437,7 @@ struct DaemonState {
 
     void release_gpu_pools() {
         for (TokenStreamSoA& t : ts) free_tokens(t);
-        vfs_snap.invalidate();
+        for (Headers& h : headers) { h.snap.invalidate(); h.slab.release(); }
         gpu_release_backend_pool();
         gpu_frontend_release_cache();
         gpu_memory().trim();
@@ -443,7 +447,38 @@ struct DaemonState {
     // while this one waits. The buffers of small projects stay, so that the next command starts faster.
     void release_if_much() {
         size_t free_b = 0, total_b = 0;
-        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < total_b / 2) release_gpu_pools();
+        auto much = [&] { return hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < total_b / 2; };
+        if (!much()) return;
+        release_other_headers();
+        gpu_memory().trim();
+        if (much()) release_gpu_pools();
+    }
+
+    void use_headers(int which) { headers_now = which; gpu_frontend_use_headers(which); }
+    // A build of a large program needs the memory, and merged commands never come twice
+    void release_other_headers() {
+        const int mine = headers_now;
+        for (int i = 0; i < (int)std::size(headers); i++) if (i != mine && headers[i].used) {
+            use_headers(i);
+            gpu_frontend_release_headers();
+            headers[i].snap.invalidate(); headers[i].slab.release(); headers[i].used = 0;
+        }
+        use_headers(mine);
+    }
+    // Finds the ones of a command that was there before, if none of its files has changed. Else makes room for new ones.
+    bool find_headers(const std::string& key) {
+        int oldest = 0;
+        for (int i = 0; i < (int)std::size(headers); i++) {
+            Headers& h = headers[i];
+            if (h.snap.valid && h.snap.req_key == key) {
+                if (h.snap.validate_disk_unchanged()) { h.used = ++clock; use_headers(i); return true; }
+                h.snap.invalidate(); h.used = 0;
+            }
+            if (h.used < headers[oldest].used) oldest = i;
+        }
+        headers[oldest].used = ++clock;
+        use_headers(oldest);
+        return false;
     }
 
     TuDesc* ensure_d_tus(size_t n) {
@@ -755,20 +790,25 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     std::vector<VfsTrackedFile> tracked_files;
     std::vector<VfsTrackedDir>  tracked_dirs;
 
-    if (daemon && !units && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
-        daemon->vfs_snap.validate_disk_unchanged())
-    {
+    bool found = false;
+    int my_headers = 0;
+    if (daemon) on_gpu([&] {
+        if (units) daemon->release_other_headers(); else found = daemon->find_headers(req_key);
+        my_headers = daemon->headers_now;
+    });
+    if (found) {
+        const DaemonVfsSnapshot& snap = daemon->headers[my_headers].snap;
         vfs_tier1_hit   = true;
-        vfs             = daemon->vfs_snap.cached_vfs;
-        all_tu_fids     = daemon->vfs_snap.cached_tu_fids;
-        tu_tail_weights = daemon->vfs_snap.cached_tu_weights;
+        vfs             = snap.cached_vfs;
+        all_tu_fids     = snap.cached_tu_fids;
+        tu_tail_weights = snap.cached_tu_weights;
         if (getenv("HIP_CC_TRACE")) {
             fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
-                    daemon->vfs_snap.tracked_files.size(), daemon->vfs_snap.tracked_dirs.size());
+                    snap.tracked_files.size(), snap.tracked_dirs.size());
             fflush(stderr);
         }
     } else {
-        if (daemon) daemon->vfs_snap.invalidate();
+        if (daemon) daemon->headers[my_headers].snap.invalidate();
         all_tu_fids = vfs_b.build_host(
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags,
@@ -805,16 +845,17 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
                 gpu_frontend_invalidate_pp_cache();
                 if (!units) have_tracking = vfs_b.collect_tracking(tracked_files, tracked_dirs);
             }
-            vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+            vfs_b.upload_to_gpu(vfs, daemon ? &daemon->headers[my_headers].slab : nullptr);
         });
         if (daemon && have_tracking) {
-            daemon->vfs_snap.req_key           = req_key;
-            daemon->vfs_snap.tracked_files     = std::move(tracked_files);
-            daemon->vfs_snap.tracked_dirs      = std::move(tracked_dirs);
-            daemon->vfs_snap.cached_vfs        = vfs;
-            daemon->vfs_snap.cached_tu_fids    = all_tu_fids;
-            daemon->vfs_snap.cached_tu_weights = tu_tail_weights;
-            daemon->vfs_snap.valid             = true;
+            DaemonVfsSnapshot& snap = daemon->headers[my_headers].snap;
+            snap.req_key           = req_key;
+            snap.tracked_files     = std::move(tracked_files);
+            snap.tracked_dirs      = std::move(tracked_dirs);
+            snap.cached_vfs        = vfs;
+            snap.cached_tu_fids    = all_tu_fids;
+            snap.cached_tu_weights = tu_tail_weights;
+            snap.valid             = true;
         }
     }
     auto t1 = std::chrono::high_resolution_clock::now();
@@ -1324,7 +1365,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             precreator.join_all();
             join_bg_pin();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
-            if (daemon) daemon->vfs_snap.invalidate();
+            if (daemon) daemon->headers[my_headers].snap.invalidate();
             else release_all();
             output_guard.done = true;
             return RC_MORE_HEADERS;

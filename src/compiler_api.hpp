@@ -134,6 +134,8 @@ struct CompiledObjResult {
 void gpu_release_backend_pool();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
+void gpu_frontend_use_headers(int which); // whose files the next calls are about: 0 to 7. What is known about each of them stays
+void gpu_frontend_release_headers(); // of the current ones
 
 // frontend.hip. The first part, following #include and #if, can run while the second is at work on another batch: see gpu_frontend_use_slot().
 void gpu_start_frontend(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, int slot);
