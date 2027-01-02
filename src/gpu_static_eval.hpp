@@ -25,6 +25,7 @@ struct StaticEval {
     const LocalTypedefTable* ltabs;
     bool                     failed;
     bool                     in_function = false; // variables count too, as long as their value is known (LocalVar::known_kind)
+    uint32_t                 through = 0;         // how many constant variables led here
 
     __device__ StaticVal fail() { failed = true; return integer(0, TID_I32); }
     __device__ StaticVal integer(int64_t v, uint32_t tid) const { return {tid, false, false, 0, 0, v, 0.0}; }
@@ -41,7 +42,33 @@ struct StaticEval {
         const uint8_t k = type(v.tid).kind;
         if (v.lval && v.has_sym && k == TY_VOID) { v.tid = TID_VOIDPTR; v.lval = false; return v; } // a function
         if (k == TY_ARRAY || k == TY_FUNC) { v.tid = ty_decay(env, v.tid); v.lval = false; return v; }
-        return v.lval ? fail() : v;
+        if (!v.lval) return v;
+        StaticVal c;
+        return constant_variable(v, c) ? c : fail();
+    }
+
+    // GNU C and clang: the value of a `const` number whose initializer is constant. For variables of a file, the initializer is
+    // evaluated again, because others may be writing the data at the same time. Names in it mean the same everywhere in the file.
+    // Static variables of a function are done one after the other, so their value is in the data.
+    __device__ __noinline__ bool constant_variable(const StaticVal& v, StaticVal& out) {
+        if (in_function || !v.has_sym || v.tkind != REL_SYM || v.i != 0 || v.target >= env.max_syms || through >= 16u) return false;
+        const SymRec& s = env.syms[v.target];
+        if (s.kind != SYM_VAR || s.body_end == 0u || s.type_id != v.tid) return false;
+        if (s.body_end == VALUE_IN_DATA) {
+            const TypeRec& t = type(v.tid);
+            uint64_t bits = 0u;
+            if (t.size > 8u || (uint64_t)s.val + t.size > env.data_cap) return false;
+            for (uint32_t b = 0; b < t.size; b++) bits |= (uint64_t)env.data[s.val + b] << (b * 8u);
+            out = integer(0, v.tid);
+            if (t.kind == TY_F32) { const uint32_t low = (uint32_t)bits; float f; memcpy(&f, &low, 4); out.f = f; }
+            else if (t.kind == TY_F64) memcpy(&out.f, &bits, 8);
+            else out = convert(integer((int64_t)bits, TID_U64), v.tid);
+            return true;
+        }
+        TokCursor c{cur.ts, s.body_start, s.body_end, cur.dscr};
+        StaticEval ev{c, env, nullptr, false, false, through + 1u};
+        out = ev.convert(ev.ternary(0), v.tid);
+        return !ev.failed && !out.has_sym && (c.pos == c.end || c.kind() == TK_COMMA || c.kind() == TK_SEMI);
     }
 
     __device__ static f80::u128 bits128(const StaticVal& v) { return ((f80::u128)v.hi << 64) | (uint64_t)v.i; }

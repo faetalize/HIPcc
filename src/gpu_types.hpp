@@ -209,10 +209,12 @@ struct SymRec {
     uint32_t asm_name_len;
     uint32_t alias_off;     // optional __attribute__((alias("..."))) target in d_src
     uint32_t alias_len;
-    uint32_t body_start;    // token range for small `static inline` asm helpers
-    uint32_t body_end;
+    uint32_t body_start;    // token range for small `static inline` asm helpers. Of a `const` number: its initializer, see
+    uint32_t body_end;      // StaticEval::constant_variable(). The end is 0 if there is none, or VALUE_IN_DATA
     uint32_t code_len;      // of a function, set when the object is laid out
 };
+
+static constexpr uint32_t VALUE_IN_DATA = UINT32_MAX; // SymRec::body_end of a variable: env.data has its final value already
 
 // ============================================================
 // Per-TU Environment (Types, Fields, Params, Top-Level Symbols, Data/Rodata/BSS)

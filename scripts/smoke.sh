@@ -272,6 +272,10 @@ done <<'EOF'
 _Complex|double f(double x) { _Complex double z = x; z = z * z; return __real__ z; }
 functions inside|int f(int a) { int g(int b) { return a + b; } return g(1); }
 not declared|int f(void) { return missing; }
+is not constant|static int a = 3; static int b = a;
+is not constant|static const volatile int a = 3; static const int b = a;
+is not constant|static const int a = a;
+is not constant|int f(int n) { static const int b = n; return b; }
 not declared|int f(void) { return missing(1); }
 not declared|int f(void) { return missing + 1; }
 builtin|int f(int a) { return __builtin_no_such_thing(a); }

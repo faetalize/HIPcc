@@ -1094,10 +1094,12 @@ struct ConstEval {
         // Single fused scan for top-level `?:`, `||`, `&&`
         uint32_t qpos = UINT32_MAX, cpos = UINT32_MAX;
         uint32_t first_lor = UINT32_MAX, first_land = UINT32_MAX;
+        bool choices = false; // anywhere, also in parentheses
         {
             int pd = 0, bd = 0, sd = 0, qd = 0;
             for (uint32_t p = arg_s; p < arg_e; p++) {
                 uint8_t tk = cur.kinds[p];
+                if (tk == TK_QUEST || tk == TK_LOR || tk == TK_LAND) choices = true;
                 if (tk == TK_LPAREN) pd++; else if (tk == TK_RPAREN) pd--;
                 else if (tk == TK_LBRACE) bd++; else if (tk == TK_RBRACE) bd--;
                 else if (tk == TK_LBRACK) sd++; else if (tk == TK_RBRACK) sd--;
@@ -1193,8 +1195,32 @@ struct ConstEval {
             }
             return false;
         }
+        // What isn't constant can still be in a branch that is not taken, as in `(1 ? 3 : f()) + 1`. Then each part in parentheses
+        // that has a choice in it is looked at on its own, which takes longer.
+        bool skip_unused = false;
+        auto once_more = [&](uint32_t& p) {
+            if (skip_unused || !choices) return false;
+            skip_unused = true;
+            p = arg_s - 1u; // the loop adds one
+            return true;
+        };
         for (uint32_t p = arg_s; p < arg_e; p++) {
             uint8_t tk = cur.kinds[p];
+            if (skip_unused && tk == TK_LPAREN) {
+                uint32_t close = p;
+                bool choice = false;
+                for (int d = 0; close < arg_e; close++) {
+                    const uint8_t k = cur.kinds[close];
+                    if (k == TK_LPAREN) d++;
+                    else if (k == TK_RPAREN) { if (--d == 0) break; }
+                    else if (d == 1 && (k == TK_QUEST || k == TK_LOR || k == TK_LAND)) choice = true;
+                }
+                if (choice && close < arg_e) {
+                    if (!check_const_p_range(p + 1u, close, cdep + 1)) return false;
+                    p = close;
+                    continue;
+                }
+            }
             if (tk == TK_IDENT) {
                 if (is_strcmp_name(cur, p)) {
                     TokCursor call{cur.ts, p, arg_e, cur.dscr};
@@ -1206,7 +1232,7 @@ struct ConstEval {
                     if (li >= 0) {
                         if (ltabs->locals[li].kind == 3 || ltabs->locals[li].kind == 2 ||
                             (ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1)) continue;
-                        return false;
+                        { if (!once_more(p)) return false; continue; }
                     }
                 }
                 int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]);
@@ -1234,7 +1260,7 @@ struct ConstEval {
                         continue;
                     }
                 }
-                return false;
+                { if (!once_more(p)) return false; continue; }
             } else if (tk == TK_SIZEOF || tk == TK_ALIGNOF || tk == TK_BUILTIN_OFFSETOF ||
                        tk == TK_BUILTIN_TYPES_COMPAT || tk == TK_BUILTIN_CONSTANT_P || tk == TK_TYPEOF) {
                 if (p + 1 < arg_e && cur.kinds[p + 1] == TK_LPAREN) {
@@ -1248,7 +1274,7 @@ struct ConstEval {
                 }
             } else if (tk == TK_STR || tk == TK_INC || tk == TK_DEC || tk == TK_ARROW || tk == TK_DOT ||
                        tk == TK_LBRACK || tk == TK_LBRACE || (tk >= TK_ASSIGN && tk <= TK_OR_ASSIGN)) {
-                return false;
+                { if (!once_more(p)) return false; continue; }
             }
         }
         if (out_val && has_constant_float(cur, env, ltabs, arg_s, arg_e, *out_val)) return true;
@@ -7807,6 +7833,11 @@ __device__ inline uint32_t warp_count_elements(const TokenStreamSoA& ts, uint32_
     return n | (braces ? 1u << 31 : 0u);
 }
 
+// A `const` number, whose value other initializers can use: StaticEval::constant_variable()
+__device__ __forceinline__ bool is_const_number(const TypeRec& t, uint32_t flags) {
+    return (flags & (SF_CONST | SF_VOLATILE | SF_THREAD)) == SF_CONST && (ty_is_int(t) || ty_is_float(t));
+}
+
 // Declares the variable of a PRE_VAR and leaves its place and value to others, see INIT_PLACE. len: if the name has a `[]`, the
 // characters of its value, or what warp_count_elements() says. False if it is no such variable after all; then nothing has been declared.
 // new_sid: the symbol to use, if it is known that nothing else has this name. Then others may declare names at the same time.
@@ -7869,6 +7900,11 @@ static __device__ __noinline__ bool declare_var(
     s.linkage    = (flags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
     s.is_defined = 1;
     s.val        = VAR_WITHOUT_PLACE | (int64_t)n;
+    if (has_value && is_const_number(env.types[tid], flags)) {
+        bool is_volatile = false; // parse_plain_type() leaves that out
+        for (uint32_t q = it.start_pos; q < it.aux0; q++) is_volatile = is_volatile || __ldg(ts.d_kind + q) == TK_VOLATILE;
+        if (!is_volatile) { s.body_start = it.aux1 + 1u; s.body_end = it.end_pos; }
+    }
     if (alone) {
         sid = (int32_t)new_sid;
         if (new_sid < env.max_syms) { env.syms[new_sid] = s; tu_link_sym(env, env.sym_hash, new_sid); }
@@ -10930,6 +10966,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];
+                                if (is_const_number(vt, dflags)) { env.syms[sid].body_start = cur.pos; env.syms[sid].body_end = cur.end; }
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                                 uint8_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)

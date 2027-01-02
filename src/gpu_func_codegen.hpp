@@ -6316,7 +6316,14 @@ struct FuncCompilerT {
                     cur.pos = save_init_p;
                     for (uint32_t z = 0; z < sz && doff + z < env->data_cap; z++) env->data[doff + z] = 0;
                     LocalTypedefTable lt_g = get_ltabs();
+                    bool is_constant = is_const_number(vt, dflags);
+                    if (is_constant) { // and not an address
+                        TokCursor c = cur;
+                        StaticEval ev{c, *env, &lt_g, false};
+                        is_constant = !ev.convert(ev.ternary(0), decl_tid).has_sym && !ev.failed;
+                    }
                     emit_global_init(cur, *env, doff, decl_tid, 0, ssec, &lt_g);
+                    if (is_constant && sym_idx < env->max_syms) env->syms[sym_idx].body_end = VALUE_IN_DATA;
                 }
             }
         } else {
