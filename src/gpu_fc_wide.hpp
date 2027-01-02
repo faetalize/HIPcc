@@ -968,9 +968,21 @@
     __device__ __noinline__ bool has_computed_goto() {
         if (cgoto.key == fn_tok_s && fn_tok_s != 0u) return cgoto.used;
         cgoto = {fn_tok_s, false, 0u, 0};
-        for (uint32_t p = fn_tok_s; p + 1u < fn_tok_e && !cgoto.used; p++)
-            cgoto.used = __ldg(cur.kinds + p) == TK_GOTO && __ldg(cur.kinds + p + 1u) == TK_STAR;
+        TokenWalk kinds(cur.kinds);
+        for (uint32_t p = fn_tok_s; (p = kinds.find(p, fn_tok_e, TK_GOTO)) + 1u < fn_tok_e && !cgoto.used; p++) cgoto.used = kinds[p + 1u] == TK_STAR;
         return cgoto.used;
+    }
+    __device__ __noinline__ int32_t goto_slot() {
+        if (!cgoto.slot) {
+            // The slot has to survive the end of every block that is open now.
+            cgoto.slot = alloc_stack(8, 8);
+            for (uint32_t i = 0; i < scope_depth; i++) if (sc->scope_frame_base[i] < frame_used) sc->scope_frame_base[i] = frame_used;
+        }
+        return cgoto.slot;
+    }
+    // The jump at `jmp` goes to gen_goto_search() of the function itself. Its label has the name of the first token, which no other can have.
+    __device__ __forceinline__ GotoPatch shared_goto(uint32_t jmp) const {
+        return {0x2A6F746F67ull, __ldg(cur.offs + fn_tok_s), __ldg(cur.lens + fn_tok_s), jmp, 0u};
     }
     __device__ __noinline__ void gen_label_address() {
         cur.pos++;
@@ -996,24 +1008,31 @@
         cur.pos++;
         const uint32_t t = ty_decay(*env, gen_expr(depth + 1).type_id);
         if (!ty_is_int(ty(t)) && ty(t).kind != TY_PTR) set_err(ERR_OPERANDS);
-        has_computed_goto();
-        if (!cgoto.slot) {
-            // The slot has to survive the end of every block that is open now.
-            cgoto.slot = alloc_stack(8, 8);
-            for (uint32_t i = 0; i < scope_depth; i++) if (sc->scope_frame_base[i] < frame_used) sc->scope_frame_base[i] = frame_used;
+        if (shared_goto_slot && inline_depth == 0u) { // one search serves all tasks of the function
+            a.mov_mr64(RBP, shared_goto_slot, RAX);
+            add_goto(shared_goto(a.jmp_rel32()));
+            return;
         }
-        a.mov_mr64(RBP, cgoto.slot, RAX);
+        has_computed_goto();
+        a.mov_mr64(RBP, goto_slot(), RAX);
         // One search serves the whole function. After a dry run its code can be gone.
         if (cgoto.dispatch && cgoto.dispatch < a.pos && a.loads_slot(cgoto.dispatch, cgoto.slot)) {
             a.patch_branch(a.jmp_rel32(), cgoto.dispatch);
             return;
         }
+        cgoto.dispatch = a.pos;
+        gen_goto_search(cgoto.slot);
+    }
+    // Jumps to the label whose value is in the slot.
+    __device__ __noinline__ void gen_goto_search(int32_t slot) {
         struct Lab { uint32_t value, tok; };
         static constexpr uint32_t CAP = sizeof(sc->asm_tpl) / sizeof(Lab);
         Lab* labs = reinterpret_cast<Lab*>(sc->asm_tpl);
         uint32_t n = 0;
-        for (uint32_t p = fn_tok_s; p + 1u < fn_tok_e; p++) {
-            if (__ldg(cur.kinds + p) != TK_IDENT || __ldg(cur.kinds + p + 1u) != TK_COLON) continue;
+        TokenWalk kinds(cur.kinds);
+        for (uint32_t colon = fn_tok_s + 1u; (colon = kinds.find(colon, fn_tok_e, TK_COLON)) < fn_tok_e; colon++) {
+            const uint32_t p = colon - 1u;
+            if (__ldg(cur.kinds + p) != TK_IDENT) continue;
             const uint8_t prev = p > fn_tok_s ? __ldg(cur.kinds + p - 1u) : (uint8_t)TK_LBRACE;
             if (!starts_statement(prev)) continue;
             if (n >= CAP) { set_err(-98); break; }
@@ -1024,8 +1043,7 @@
         }
         for (uint32_t i = 1; i < n; i++) if (labs[i].value == labs[i - 1u].value) set_err(ERR_EXPRESSION); // two names with the same value
         if (n == 0u) { set_err(ERR_NO_LABEL); return; }
-        cgoto.dispatch = a.pos;
-        a.mov_rm64(RAX, RBP, cgoto.slot);
+        a.mov_rm64(RAX, RBP, slot);
         struct Part { uint32_t lo, hi, patch; };
         Part todo[12];
         uint32_t nt = 0;
@@ -1045,8 +1063,8 @@
             todo[nt++] = {r.lo, mid, UINT32_MAX};
         }
         // A label that only exists as a value would never be found.
-        for (uint32_t p = fn_tok_s + 1u; p + 1u < fn_tok_e; p++) {
-            if (__ldg(cur.kinds + p) != TK_LAND || __ldg(cur.kinds + p + 1u) != TK_IDENT) continue;
+        for (uint32_t p = fn_tok_s + 1u; (p = kinds.find(p, fn_tok_e, TK_LAND)) + 1u < fn_tok_e; p++) {
+            if (__ldg(cur.kinds + p + 1u) != TK_IDENT) continue;
             const uint8_t prev = __ldg(cur.kinds + p - 1u);
             if (prev != TK_LBRACE && prev != TK_COMMA && prev != TK_ASSIGN) continue;
             const uint32_t v = tu_label_value(__ldg(cur.vals + p + 1u));

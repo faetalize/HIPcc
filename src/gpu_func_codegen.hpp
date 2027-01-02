@@ -284,6 +284,7 @@ struct FuncCompilerT {
     bool         has_any_const_local; // O(1) guard for invalidate_mutated_locals!
     bool         has_any_cleanup;     // O(1) guard for has_cleanup_in!
     ComputedGoto cgoto;
+    int32_t      shared_goto_slot; // ComputedGoto::slot of a function with tasks, 0 if it has no `goto *`. The function itself has the code behind it, for all
     uint32_t     num_local_labels;    // `__label__` names of the open blocks
     uint32_t     num_const_locals;    // tracked known_kind==1 locals in sc->const_local_list
     uint64_t     addr_taken[4];       // see note_addresses_taken()
@@ -338,7 +339,8 @@ struct FuncCompilerT {
     __device__ __noinline__ void note_addresses_taken(uint32_t s, uint32_t e) {
         taken_s = s;
         taken_e = e;
-        for (uint32_t p = s; p + 1u < e; p++) {
+        TokenWalk kinds(cur.kinds);
+        for (uint32_t p = s; (p = kinds.find(p, e, TK_AMP)) + 1u < e; p++) {
             const uint32_t q = address_operand(p, s, e);
             if (!q) continue;
             const uint64_t h = __ldg(cur.vals + q);
@@ -365,7 +367,8 @@ struct FuncCompilerT {
         return branch_depth == 0 && lv.known_kind <= 1 && !address_is_taken(lv.name_hash);
     }
     __device__ __noinline__ bool find_address_taken(uint64_t name_hash) const {
-        for (uint32_t p = taken_s; p + 1u < taken_e; p++)
+        TokenWalk kinds(cur.kinds);
+        for (uint32_t p = taken_s; (p = kinds.find(p, taken_e, TK_AMP)) + 1u < taken_e; p++)
             if (const uint32_t q = address_operand(p, taken_s, taken_e); q && __ldg(cur.vals + q) == name_hash) return true;
         return false;
     }
@@ -8206,20 +8209,20 @@ struct FuncCompilerT {
     }
     // Whether [s, e) has a statement that leaves it. Such a jump can't be in code that may be dropped: see add_goto().
     __device__ __noinline__ bool has_jumps(uint32_t s, uint32_t e) const {
-        for (uint32_t p = s; p < e; p++) {
-            const uint8_t k = __ldg(cur.kinds + p);
-            if (k == TK_RETURN || k == TK_BREAK || k == TK_CONTINUE || k == TK_GOTO) return true;
-        }
-        return false;
+        return TokenWalk(cur.kinds).find(s, e, TK_RETURN, TK_BREAK, TK_CONTINUE, TK_GOTO) < e;
     }
-    // Whether [s, e) has a label of a switch around it.
-    __device__ __noinline__ bool has_case_outside(uint32_t s, uint32_t e) const {
-        for (uint32_t p = s; p < e; p++) {
-            const uint8_t k = __ldg(cur.kinds + p);
-            if (k == TK_CASE || k == TK_DEFAULT) return true;
-            if (k != TK_SWITCH || p + 1u >= e || __ldg(cur.kinds + p + 1u) != TK_LPAREN) continue;
+    // Whether the statement [s, e), which starts with `first`, has a label of a switch around it.
+    __device__ __forceinline__ bool has_case_outside(uint8_t first, uint32_t s, uint32_t e) const {
+        const bool can_have = first == TK_LBRACE || first == TK_IF || first == TK_FOR || first == TK_WHILE || first == TK_DO || first == TK_SWITCH || (first == TK_IDENT && __ldg(cur.kinds + s + 1u) == TK_COLON);
+        return can_have && find_case_outside(s, e);
+    }
+    __device__ __noinline__ bool find_case_outside(uint32_t s, uint32_t e) const {
+        TokenWalk kinds(cur.kinds);
+        for (uint32_t p = s; (p = kinds.find(p, e, TK_CASE, TK_DEFAULT, TK_SWITCH)) < e; p++) {
+            if (kinds[p] != TK_SWITCH) return true;
+            if (p + 1u >= e || kinds[p + 1u] != TK_LPAREN) continue;
             uint32_t end = p;
-            if (!fork_skip_statement(cur.kinds, cur.ts->d_match, end, e, 0) || end <= p) return true;
+            if (!fork_skip_statement(kinds, cur.ts->d_match, end, e) || end <= p) return true;
             p = end - 1u;
         }
         return false;
@@ -8228,18 +8231,21 @@ struct FuncCompilerT {
         return forks.tasks && inline_depth == 0u && cur.pos >= no_fork_until && !a.overflow && err_code == 0;
     }
     // The end of the statements from here on that one task gets, or 0 if they aren't worth one. `ends`: the last one leaves the block.
-    __device__ __noinline__ uint32_t find_fork(bool& ends, bool only_one = false) {
+    // `want`: it gets statements until it has that many tokens.
+    __device__ __noinline__ uint32_t find_fork(bool& ends, uint32_t want, bool only_one = false) {
+        TokenWalk kinds(cur.kinds);
         const uint32_t s = cur.pos;
         uint32_t p = s;
         ends = false;
-        while (p < cur.end && p - s < forks.tokens && !ends && !(only_one && p != s)) {
-            const uint8_t k = __ldg(cur.kinds + p), k1 = p + 1u < cur.end ? __ldg(cur.kinds + p + 1u) : (uint8_t)TK_EOF;
+        while (p < cur.end && p - s < want && !ends && !(only_one && p != s)) {
+            const uint8_t k = kinds[p], k1 = p + 1u < cur.end ? kinds[p + 1u] : (uint8_t)TK_EOF;
             if (k == TK_RBRACE || k == TK_EOF || k == TK_CASE || k == TK_DEFAULT || k == TK_STATIC_ASSERT || (k == TK_IDENT && k1 == TK_COLON)) break;
-            if (fork_maybe_declaration(cur.kinds, p, cur.end)) break;
+            if (fork_maybe_declaration(kinds, p, cur.end)) break;
             uint32_t q = p;
-            if (!fork_skip_statement(cur.kinds, cur.ts->d_match, q, cur.end, 0) || q <= p) break;
+            if (!fork_skip_statement(kinds, cur.ts->d_match, q, cur.end) || q <= p) break;
+            if (p - s >= forks.least && q - s > 2u * want) break; // a large statement gets a task of its own
             if (is_kernel_model() && branch_depth == 0 && k == TK_IDENT && k1 >= TK_ASSIGN && k1 <= TK_OR_ASSIGN && q > p + 3u && may_make_known(p, q)) break;
-            if (loop_depth > 0u && sc->loops[loop_depth - 1u].is_switch && has_case_outside(p, q)) break;
+            if (loop_depth > 0u && sc->loops[loop_depth - 1u].is_switch && has_case_outside(k, p, q)) break;
             ends = k == TK_RETURN || k == TK_GOTO || k == TK_BREAK || k == TK_CONTINUE;
             p = q;
         }
@@ -8249,6 +8255,7 @@ struct FuncCompilerT {
     }
     // The same for cases of the switch whose body the cursor is in: whole ones, up to the label of another one.
     __device__ __noinline__ uint32_t find_arms(bool& has_default) {
+        TokenWalk kinds(cur.kinds);
         const uint32_t s = cur.pos;
         uint32_t p = s, good = 0u;
         has_default = false;
@@ -8256,11 +8263,11 @@ struct FuncCompilerT {
             const uint32_t arm = p;
             bool with_default = false;
             while (p + 1u < cur.end) { // labels
-                const uint8_t k = __ldg(cur.kinds + p);
-                if (k == TK_DEFAULT || (k == TK_IDENT && __ldg(cur.kinds + p + 1u) == TK_COLON)) { with_default = with_default || k == TK_DEFAULT; p += 2u; continue; }
+                const uint8_t k = kinds[p];
+                if (k == TK_DEFAULT || (k == TK_IDENT && kinds[p + 1u] == TK_COLON)) { with_default = with_default || k == TK_DEFAULT; p += 2u; continue; }
                 if (k != TK_CASE) break;
-                for (p++; p < cur.end && __ldg(cur.kinds + p) != TK_COLON; p++) {
-                    const uint8_t c = __ldg(cur.kinds + p);
+                for (p++; p < cur.end && kinds[p] != TK_COLON; p++) {
+                    const uint8_t c = kinds[p];
                     if (c == TK_QUEST) return 0u; // has a colon of its own
                     if (c == TK_LPAREN) p = __ldg(cur.ts->d_match + p);
                 }
@@ -8268,16 +8275,16 @@ struct FuncCompilerT {
             }
             bool fine = true;
             while (fine && p < cur.end) {
-                const uint8_t k = __ldg(cur.kinds + p);
+                const uint8_t k = kinds[p];
                 if (k == TK_CASE || k == TK_DEFAULT || k == TK_RBRACE) break;
                 uint32_t q = p;
-                fine = !fork_maybe_declaration(cur.kinds, p, cur.end) && fork_skip_statement(cur.kinds, cur.ts->d_match, q, cur.end, 0) && q > p && !has_case_outside(p, q) && q - arm <= 2u * forks.tokens;
+                fine = !fork_maybe_declaration(kinds, p, cur.end) && fork_skip_statement(kinds, cur.ts->d_match, q, cur.end) && q > p && !has_case_outside(k, p, q) && q - arm <= 2u * forks.tokens;
                 p = q;
             }
             if (!fine) break;
             good = p;
             has_default = has_default || with_default;
-            if (p < cur.end && __ldg(cur.kinds + p) == TK_RBRACE) break;
+            if (p < cur.end && kinds[p] == TK_RBRACE) break;
         }
         if (good >= s + forks.least) return good;
         no_fork_until = s + 1u;
@@ -8331,23 +8338,24 @@ struct FuncCompilerT {
     // conditions is true, the code of one ends where that of the next one begins, else it jumps to the end of the chain. Stops at the
     // first `if` that there was no room for, or where it is at once if the chain isn't one for this.
     __device__ __noinline__ void fork_chain() {
+        TokenWalk kinds(cur.kinds);
         const uint32_t s = cur.pos;
         uint32_t e = s;
-        if (!fork_skip_statement(cur.kinds, cur.ts->d_match, e, cur.end, 0) || e - s < 3u * forks.tokens) return;
-        if (loop_depth > 0u && sc->loops[loop_depth - 1u].is_switch && has_case_outside(s, e)) return;
+        if (!fork_skip_statement(kinds, cur.ts->d_match, e, cur.end) || e - s < 3u * forks.tokens) return;
+        if (loop_depth > 0u && sc->loops[loop_depth - 1u].is_switch && find_case_outside(s, e)) return;
         for (int pass = 0; pass < 2; pass++) {
             uint32_t from = s, p = s;
             while (p < e) {
                 bool last = true;
-                if (__ldg(cur.kinds + p) == TK_IF) {
+                if (kinds[p] == TK_IF) {
                     const uint32_t cond = p + 1u;
                     p = __ldg(cur.ts->d_match + cond) + 1u;
                     // The worker of a later condition would not know what this one does, or that it is a constant.
                     if (pass == 0 && (p >= e || (has_any_const_local && changes_known_local(cond, p)) || may_be_constant(cond, p))) return;
-                    if (!fork_skip_statement(cur.kinds, cur.ts->d_match, p, e, 0)) return;
-                    if (p + 1u < e && __ldg(cur.kinds + p) == TK_ELSE) { p++; last = false; }
+                    if (!fork_skip_statement(kinds, cur.ts->d_match, p, e)) return;
+                    if (p + 1u < e && kinds[p] == TK_ELSE) { p++; last = false; }
                 } else p = e; // the last `else`
-                if (pass == 0 || (!last && (p - from < forks.tokens || __ldg(cur.kinds + p) != TK_IF))) continue;
+                if (pass == 0 || (!last && (p - from < forks.tokens || kinds[p] != TK_IF))) continue;
                 if ((last && from == s) || !fork(p, last ? FORK_STATEMENTS : FORK_CHAIN)) return; // one piece would be split the same way again
                 from = p;
             }
@@ -8372,6 +8380,7 @@ struct FuncCompilerT {
         }
         const uint32_t no = atomicAdd(forks.ctl + FQ_TASKS, 1u);
         if (no >= forks.max_tasks) return false;
+        if (fork_task == FORK_NONE && !has_tasks && has_computed_goto()) shared_goto_slot = goto_slot();
         ForkState st{};
         st.ret_tid = ret_tid; st.fn_tok_s = fn_tok_s; st.fn_tok_e = fn_tok_e;
         st.sret_rbp_off = sret_rbp_off; st.rsa_rbp_off = rsa_rbp_off; st.va_overflow_off = va_overflow_off; st.frame_used = frame_used; st.branch_depth = branch_depth;
@@ -8382,6 +8391,7 @@ struct FuncCompilerT {
         st.break_base = loop_depth > 0u ? sc->loops[loop_depth - 1u].local_base : FORK_NONE;
         st.in_switch = loop_depth > 0u && sc->loops[loop_depth - 1u].is_switch;
         if (kind == FORK_ARMS) { st.switch_tid = sc->switches[switch_depth - 1u].expr_tid; st.switch_slot = sc->switches[switch_depth - 1u].expr_slot; }
+        st.goto_slot = shared_goto_slot;
         st.continue_base = FORK_NONE;
         for (uint32_t l = loop_depth; l > 0u && st.continue_base == FORK_NONE; l--) if (!sc->loops[l - 1u].is_switch) st.continue_base = sc->loops[l - 1u].local_base;
         st.has_const_local = has_any_const_local; st.has_cleanup = has_any_cleanup; st.in_value = inside;
@@ -8418,16 +8428,23 @@ struct FuncCompilerT {
     __device__ __forceinline__ void gen_branch(int depth) {
         if (cur.kind() != TK_LBRACE && may_fork()) {
             bool ends;
-            const uint32_t e = find_fork(ends, true);
+            const uint32_t e = find_fork(ends, forks.tokens, true);
             if (e && fork(e)) { stmt_terminated = ends; return; }
         }
         gen_stmt(depth);
     }
 
     // The statements up to the end of a block. True if the end can't be reached. `task`: they are all that this worker was given,
-    // so it doesn't hand them out once more, only what is inside.
-    __device__ __noinline__ bool gen_statements(int depth, bool task = false, bool of_switch = false) {
+    // so it doesn't hand them out once more, only parts of them if they are many (`may_split`), and what is inside.
+    __device__ __noinline__ bool gen_statements(int depth, bool task = false, bool of_switch = false, bool may_split = true) {
         bool block_dead = false;
+        const uint32_t start = cur.pos;
+        uint32_t want = forks.tokens;
+        if (forks.tasks && inline_depth == 0u && cur.end - start > 2u * FORK_PARTS * want) { // handing out one small part after the other would take too long
+            const uint32_t end = task ? cur.end : __ldg(cur.kinds + start - 1u) == TK_LBRACE ? __ldg(cur.ts->d_match + start - 1u) : start;
+            if (end <= cur.end && end > start && (end - start) / FORK_PARTS > want) want = (end - start) / FORK_PARTS;
+        }
+        if (task && cur.end - start <= 2u * forks.tokens) may_split = false;
         while (cur.pos < cur.end && cur.kind() != TK_RBRACE && cur.kind() != TK_EOF) {
             uint32_t before = cur.pos;
             if (at_label()) {
@@ -8467,10 +8484,11 @@ struct FuncCompilerT {
                 }
                 block_dead = false;
             }
-            if (!task && may_fork()) {
+            if (may_split && may_fork()) {
                 bool ends;
-                const uint32_t e = find_fork(ends);
-                if (e && fork(e)) { block_dead = ends; continue; }
+                const uint32_t e = find_fork(ends, want);
+                if (task && cur.pos == start && e == cur.end) may_split = false; // nobody would have less to do
+                else if (e && fork(e)) { block_dead = ends; continue; }
             }
             if (is_local_or_global_type_start()) {
                 if (task) { set_err(ERR_SYNTAX); return false; } // find_fork() took it for something else: the function is compiled again by one worker
@@ -8614,7 +8632,7 @@ struct FuncCompilerT {
                 a.patch_branch(j_else, a.pos);
                 if (cur.kind() == TK_IF && may_fork()) { // all that is left of a long chain
                     bool ends;
-                    const uint32_t e = find_fork(ends, true);
+                    const uint32_t e = find_fork(ends, forks.tokens, true);
                     if (e >= cur.pos + 2u * forks.tokens && fork(e)) { branch_depth--; stmt_terminated = false; break; }
                 }
                 if (cur.kind() == TK_IF && sc->if_jmp_sp + 1u < FC_MAX_IF_JMPS * sc->table_mul) {
@@ -8965,6 +8983,7 @@ struct FuncCompilerT {
         has_any_const_local = false;
         has_any_cleanup = false;
         cgoto = {};
+        shared_goto_slot = 0;
         note_addresses_taken(cur.pos, cur.end);
         num_const_locals = 0;
         const_local_bloom = 0ULL;
@@ -8993,6 +9012,13 @@ struct FuncCompilerT {
         // Parse and compile function body `{ ... }`!
         gen_stmt(0);
 
+        if (has_tasks && shared_goto_slot) { // where the `goto *` of all tasks go
+            const uint32_t over = a.jmp_rel32();
+            const GotoPatch to = shared_goto(0u);
+            if (room(num_labels, FC_MAX_LABELS)) sc->labels[num_labels++] = {to.hash, to.off, to.len, a.pos, to.inline_id};
+            gen_goto_search(shared_goto_slot);
+            a.patch_branch(over, a.pos);
+        }
         find_labels();
         if (!has_tasks) for (uint32_t g = 0; g < num_gotos; g++) if (goto_exists(g) && a.ops[sc->gotos[g].jmp_disp_at].imm == UINT32_MAX && err_code == 0) err_code = ERR_NO_LABEL;
 
@@ -9076,6 +9102,7 @@ struct FuncCompilerT {
         inline_depth = cur_inline_id = fn_local_base = num_call_args = 0;
         static_seq = asm_seq = inline_seq = number_base(t.tok_s);
         cgoto = {};
+        shared_goto_slot = st.goto_slot;
         stmt_terminated = false;
         err_code = 0;
         err_pos = 0;
@@ -9113,7 +9140,7 @@ struct FuncCompilerT {
         if (t.kind == FORK_ARMS) sc->switches[switch_depth++] = {0u, 0u, 0u, -1, 0u, st.switch_tid, st.switch_slot};
         if (t.kind == FORK_CHAIN) { gen_if(1); if (cur.pos != cur.end) set_err(ERR_SYNTAX); }
         else if (t.kind == FORK_ROWS) gen_rows(t.data_off, t.value_tid, (uint8_t)t.data_sec, cur.end);
-        else if (t.kind == FORK_STATEMENTS || t.kind == FORK_ARMS) gen_statements(0, true);
+        else if (t.kind == FORK_STATEMENTS || t.kind == FORK_ARMS) gen_statements(0, true, false, t.kind == FORK_STATEMENTS);
         else {
             const uint32_t from = ty_decay(*env, gen_assign(1).type_id);
             if (cur.pos != cur.end) set_err(ERR_SYNTAX);

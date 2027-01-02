@@ -20,6 +20,7 @@
 static constexpr uint32_t FORK_FUNCTION = 400u; // tokens of a function that is worth it
 static constexpr uint32_t FORK_TOKENS   = 220u; // a task gets statements until it has that many
 static constexpr uint32_t FORK_LEAST    = 90u;  // and at least that many, or its worker would spend more time on getting started
+static constexpr uint32_t FORK_PARTS    = 8u;   // a block that is much larger is first split into about that many parts, which then split themselves
 static constexpr uint32_t FORK_VALUE    = 150u; // tokens of a value
 static constexpr uint32_t FORK_NONE     = UINT32_MAX;
 // How a task ends: as statements, or as a value that is converted to ForkTask::value_tid, by an assignment or a cast
@@ -78,6 +79,7 @@ struct ForkState {
     uint8_t  in_switch, has_const_local, has_cleanup, in_value; // in_value: the code around it may have something on the stack, and the IR may be dropped
     uint32_t switch_tid;
     int32_t  switch_slot; // of the value of the switch, for FORK_ARMS
+    int32_t  goto_slot;   // FuncCompiler::shared_goto_slot
     uint64_t addr_taken[4];
 };
 struct ForkQueue {
@@ -125,10 +127,45 @@ __device__ __forceinline__ void fork_copy(void* dst, const void* src, uint32_t n
 }
 __device__ __forceinline__ uint32_t fork_round(uint32_t bytes) { return (bytes + 7u) & ~7u; }
 
+// Reads the kinds of tokens, 16 at once, and keeps them. One worker walks over all of a large function before others can
+// help, and each read takes hundreds of clocks, however much it gets.
+struct TokenWalk {
+    const uint8_t* kinds;
+    uintptr_t at = 0u; // where `low` and `high` are from
+    uint64_t low = 0ull, high = 0ull;
+    __device__ __forceinline__ explicit TokenWalk(const uint8_t* k) : kinds(k) {}
+    __device__ __forceinline__ uint32_t load(uint32_t p) { // returns the place of token p in the 16
+        const uintptr_t a = (uintptr_t)(kinds + p), from = a & ~(uintptr_t)15u;
+        if (from != at) {
+            const ulonglong2 x = __ldg((const ulonglong2*)from);
+            at = from; low = x.x; high = x.y;
+        }
+        return (uint32_t)(a - from);
+    }
+    __device__ __forceinline__ uint8_t operator[](uint32_t p) {
+        const uint32_t i = load(p);
+        return (uint8_t)((i < 8u ? low : high) >> (8u * (i & 7u)));
+    }
+    // The first token of one of these kinds in [p, e), or e
+    template <class... Kinds>
+    __device__ __forceinline__ uint32_t find(uint32_t p, uint32_t e, Kinds... wanted) {
+        constexpr uint64_t ONES = 0x0101010101010101ull, HIGH = ONES << 7;
+        while (p < e) {
+            const uint32_t i = load(p), skip = i & 7u;
+            const uint64_t eight = i < 8u ? low : high, before = (1ull << (8u * skip)) - 1ull;
+            uint64_t hits = 0ull; // the lowest bit is right, the ones above it may not be
+            ((hits |= [&](uint64_t x) { x |= before; return (x - ONES) & ~x & HIGH; }(eight ^ ONES * (uint8_t)wanted)), ...);
+            if (hits) { p += ((uint32_t)__ffsll((long long)hits) - 1u) / 8u - skip; return p < e ? p : e; }
+            p += 8u - skip;
+        }
+        return e;
+    }
+};
+
 __device__ __forceinline__ bool fork_maybe_declaration(
-    const uint8_t* __restrict__ kinds, uint32_t p, uint32_t be)
+    TokenWalk& kinds, uint32_t p, uint32_t be)
 {
-    uint8_t k = __ldg(kinds + p);
+    uint8_t k = kinds[p];
     switch (k) {
         case TK_AUTO: case TK_BOOL: case TK_CHAR_KW: case TK_COMPLEX:
         case TK_CONST: case TK_DOUBLE: case TK_ENUM: case TK_EXTERN:
@@ -142,7 +179,7 @@ __device__ __forceinline__ bool fork_maybe_declaration(
             return true;
         case TK_IDENT:
             if (p + 1u < be) {
-                uint8_t k1 = __ldg(kinds + p + 1u);
+                uint8_t k1 = kinds[p + 1u];
                 if (k1 == TK_IDENT || k1 == TK_STAR || k1 == TK_CONST ||
                     k1 == TK_VOLATILE || k1 == TK_RESTRICT || k1 == TK_ATTRIBUTE) {
                     return true;
@@ -154,80 +191,64 @@ __device__ __forceinline__ bool fork_maybe_declaration(
     }
 }
 
-inline __device__ bool fork_skip_statement(
-    const uint8_t* __restrict__ kinds,
+// Moves p behind the statement that starts there. False if that isn't clear. A loop, not a function that calls itself: a call
+// saves registers in slow memory, which took 6,000 clocks for each statement of a large function.
+__device__ __forceinline__ bool fork_skip_statement(
+    TokenWalk& kinds,
     const uint32_t* __restrict__ match,
-    uint32_t& p, uint32_t be, int depth)
+    uint32_t& p, uint32_t be)
 {
-    if (depth > 32 || p >= be) return false;
-    // Consume leading `ident:` labels
-    while (p + 1u < be && __ldg(kinds + p) == TK_IDENT && __ldg(kinds + p + 1u) == TK_COLON) {
-        p += 2u;
-    }
-    if (p >= be) return true;
-    uint8_t k = __ldg(kinds + p);
-    if (k == TK_SEMI) { p++; return true; }
-    if (k == TK_LBRACE) {
-        uint32_t rb = __ldg(match + p);
-        if (rb == UINT32_MAX || rb >= be) return false;
-        p = rb + 1u;
+    uint32_t open = 0u, depth = 0u; // the `if` (0) and `do` (1) around the statement, the innermost in the lowest bit
+    auto skip_parens = [&]() {
+        if (p >= be || kinds[p] != TK_LPAREN) return false;
+        const uint32_t m = __ldg(match + p);
+        if (m == UINT32_MAX || m >= be) return false;
+        p = m + 1u;
         return true;
-    }
-    if (k == TK_IF) {
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        if (!fork_skip_statement(kinds, match, p, be, depth + 1)) return false;
-        while (p < be && __ldg(kinds + p) == TK_ELSE) {
+    };
+    for (;;) {
+        while (p + 1u < be && kinds[p] == TK_IDENT && kinds[p + 1u] == TK_COLON) p += 2u; // labels
+        if (p >= be) return false;
+        const uint8_t k = kinds[p];
+        if (k == TK_IF || k == TK_DO) {
             p++;
-            if (p < be && __ldg(kinds + p) == TK_IF) {
-                p++;
-                if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-                uint32_t rp2 = __ldg(match + p);
-                if (rp2 == UINT32_MAX || rp2 >= be) return false;
-                p = rp2 + 1u;
-                if (!fork_skip_statement(kinds, match, p, be, depth + 1)) return false;
-            } else {
-                if (!fork_skip_statement(kinds, match, p, be, depth + 1)) return false;
-                break;
-            }
-        }
-        return true;
-    }
-    if (k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        return fork_skip_statement(kinds, match, p, be, depth + 1);
-    }
-    if (k == TK_DO) {
-        p++;
-        if (!fork_skip_statement(kinds, match, p, be, depth + 1)) return false;
-        if (p >= be || __ldg(kinds + p) != TK_WHILE) return false;
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        if (p < be && __ldg(kinds + p) == TK_SEMI) p++;
-        return true;
-    }
-    // Expression statement / declaration / return / goto / asm -> scan to `;` using O(1) match jumps!
-    while (p < be) {
-        uint8_t tk = __ldg(kinds + p);
-        if (tk == TK_SEMI) { p++; return true; }
-        if (tk == TK_LPAREN || tk == TK_LBRACE || tk == TK_LBRACK) {
-            uint32_t m = __ldg(match + p);
-            if (m == UINT32_MAX || m >= be) return false;
-            p = m + 1u;
+            if (depth == 32u || (k == TK_IF && !skip_parens())) return false;
+            open = open << 1 | (k == TK_DO ? 1u : 0u);
+            depth++;
             continue;
         }
-        if (tk == TK_RBRACE) return false;
+        if (k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
+            p++;
+            if (!skip_parens()) return false;
+            continue;
+        }
+        if (k == TK_LBRACE) {
+            const uint32_t m = __ldg(match + p);
+            if (m == UINT32_MAX || m >= be) return false;
+            p = m + 1u;
+        } else for (;;) { // up to the `;`
+            p = kinds.find(p, be, TK_SEMI, TK_LPAREN, TK_LBRACE, TK_LBRACK, TK_RBRACE);
+            if (p >= be) return false;
+            const uint8_t t = kinds[p];
+            if (t == TK_RBRACE) return false;
+            if (t == TK_SEMI) { p++; break; }
+            const uint32_t m = __ldg(match + p);
+            if (m == UINT32_MAX || m >= be) return false;
+            p = m + 1u;
+        }
+        // It may end the statements around it, too.
+        bool has_else = false;
+        while (depth > 0u && !has_else) {
+            const bool is_do = (open & 1u) != 0u;
+            open >>= 1;
+            depth--;
+            if (!is_do) { has_else = p < be && kinds[p] == TK_ELSE; continue; }
+            if (p >= be || kinds[p] != TK_WHILE) return false;
+            p++;
+            if (!skip_parens()) return false;
+            if (p < be && kinds[p] == TK_SEMI) p++;
+        }
+        if (!has_else) return true;
         p++;
     }
-    return false;
 }
