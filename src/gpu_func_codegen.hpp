@@ -513,6 +513,16 @@ struct FuncCompilerT {
         }
     }
 
+    // For a variable that was added before its value was looked at
+    __device__ inline void set_known(uint32_t idx, uint8_t known_kind, int64_t value, int32_t known_sym_id) {
+        LocalVar& lv = sc->locals[idx];
+        if (address_is_taken(lv.name_hash)) return; // as in add_local()
+        lv.known_kind   = known_kind;
+        lv.known_sym_id = known_sym_id;
+        lv.enum_val     = value;
+        if (known_kind == 1) register_const_local(idx);
+    }
+
     __device__ inline bool has_cleanup_in(uint32_t target) const {
         if (!has_any_cleanup) return false;
         for (int32_t i = (int32_t)num_locals - 1; i >= (int32_t)target; i--) {
@@ -6525,10 +6535,13 @@ struct FuncCompilerT {
                         if (!cur.match(TK_COMMA)) break;
                         continue;
                     }
-                    if (l_kk == 0 && has_init && !ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
-                        l_kk = known_value(vt, dflags, l_kval, l_ksym);
-                    }
+                    // Before its initializer is looked at, which can already use the name: `T *p = (typeof(p))q;`
+                    const uint32_t own = num_locals;
                     add_local(nh, no, nl, decl_tid, slot, 0, l_kval, l_kk, l_ksym);
+                    if (l_kk == 0 && has_init && num_locals > own && !ty_is_agg(vt) && vt.kind != TY_ARRAY && cur.kind() != TK_LBRACE) {
+                        l_kk = known_value(vt, dflags, l_kval, l_ksym);
+                        if (l_kk != 0) set_known(own, l_kk, l_kval, l_ksym);
+                    }
                     if (cleanup_sid >= 0 && num_locals > 0) {
                         LocalVar& lv = sc->locals[num_locals - 1u];
                         lv.cleanup_sid = cleanup_sid;
