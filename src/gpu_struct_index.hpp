@@ -1,6 +1,6 @@
 #pragma once
 #include "common.hpp"
-#include <hipcub/hipcub.hpp>
+#include "gpu_cub.hpp"
 
 // ============================================================
 // Vectorized 2-Pass Data-Parallel GPU Structural Indexer
@@ -127,7 +127,7 @@ __global__ void k_idx_fused_emit(
         typename BlockScanI::TempStorage si;
         typename BlockScanU::TempStorage su;
     } s_tmp;
-    __shared__ int32_t  s_depth[IDX_TILE];
+    alignas(16) __shared__ int32_t  s_depth[IDX_TILE];
     __shared__ uint32_t s_tu0;
     __shared__ uint32_t s_has_eof;
     __shared__ int32_t  s_blk_d0;

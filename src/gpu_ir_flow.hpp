@@ -77,7 +77,7 @@ struct FlowSmem {
 
 // For a value that all lanes have: the compiler then keeps it in scalar registers and branches without masks.
 template <typename T> __device__ __forceinline__ T uniform(T v) {
-#ifdef __HIP_DEVICE_COMPILE__
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_AMD__) // a hint only, and NVIDIA has no scalar registers to use
     static_assert(sizeof(T) % 4u == 0u);
     uint32_t w[sizeof(T) / 4u];
     __builtin_memcpy(w, &v, sizeof(T));
@@ -85,6 +85,14 @@ template <typename T> __device__ __forceinline__ T uniform(T v) {
     __builtin_memcpy(&v, w, sizeof(T));
 #endif
     return v;
+}
+// The value of lane 0, for all lanes of the warp
+__device__ __forceinline__ uint32_t from_lane_0(uint32_t v) {
+#if defined(__HIP_PLATFORM_NVIDIA__)
+    return __shfl_sync(0xFFFFFFFFu, v, 0);
+#else
+    return uniform(v); // takes it from the first lane that runs
+#endif
 }
 __device__ __forceinline__ uint32_t lanes_where(bool b) { return __ballot_sync(0xFFFFFFFFu, b); }
 __device__ __forceinline__ uint64_t or_of_lanes(uint64_t v) {
@@ -1570,7 +1578,7 @@ struct FlowPass {
                     const uint32_t at = label_of((uint32_t)o.imm);
                     const uint32_t mine = lane < 8u ? live_at[at].w[lane] : 0u;
                     if (lane - 1u < 7u) m.live[lane] |= lane == 1u ? mine & ~0xFFFFu : mine;
-                    regs |= uniform(mine);
+                    regs |= from_lane_0(mine);
                     wide |= uniform(live_at[at].w[1]) & 0xFFFFu;
                     if (o.imm <= i && lane == 0u) early[at >> 5] |= 1u << (at & 31u);
                 }
@@ -2037,7 +2045,7 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
     while (true) {
         uint32_t slot = 0u;
         if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
-        slot = uniform(slot);
+        slot = from_lane_0(slot);
         if (slot >= total_funcs) break;
         const uint32_t jid = uniform(d_order[slot]);
         FuncJob& fj = d_jobs[jid];
@@ -2090,7 +2098,7 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
             if (any && total <= INLINE_MAX_CALLER && copy + copies <= IR_MAX_COPIES) {
                 uint32_t off = 0u;
                 if (lane == 0u) off = atomicAdd(d_ir_bump, total);
-                off = uniform(off);
+                off = from_lane_0(off);
                 if (off + total <= ir_arena_cap) { // else the batch runs again with a larger one
                     IrOp* out = d_ir_arena + off;
                     const int32_t below = (int32_t)ir_frame_size(ops);
@@ -2240,7 +2248,7 @@ __global__ __launch_bounds__(64) void k_ir_finish(
     while (true) {
         uint32_t jid = 0u;
         if (lane == 0u) jid = atomicAdd(d_next_job, 1u);
-        jid = uniform(jid);
+        jid = from_lane_0(jid);
         if (jid >= total_funcs) break;
         if ((d_jobs[jid].func_flags & 512u) || d_jobs[jid].error_code != 0) continue;
         const TuEnv& env = d_envs[uniform(d_jobs[jid].tu_id)];

@@ -9,7 +9,7 @@
 #include "gpu_elf.hpp"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
-#include <hipcub/hipcub.hpp>
+#include "gpu_cub.hpp"
 #include <chrono>
 #include <memory>
 #include <atomic>
@@ -263,7 +263,7 @@ __global__ void k_list_windows(SharedText st, const uint32_t* __restrict__ d_use
         const uint32_t first = d_use_first[st.d_tu_segs[t]], n = d_use_first[st.d_tu_segs[t + 1u]] - first, w0 = d_file_windows[t], w1 = d_file_windows[t + 1u];
         for (uint32_t w = w0 + threadIdx.x; w < w1; w += blockDim.x) {
             const uint32_t at = (w - w0) * PRE_WINDOW;
-            d_base[w] = first + at; d_cnts[w] = std::min(PRE_WINDOW, n - at); d_file_of[w] = t;
+            d_base[w] = first + at; d_cnts[w] = std::min(+PRE_WINDOW, n - at); d_file_of[w] = t;
         }
     }
 }

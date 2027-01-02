@@ -1,7 +1,7 @@
 #pragma once
 #include "common.hpp"
 #include <mutex>
-#include <hipcub/hipcub.hpp>
+#include "gpu_cub.hpp"
 #include <vector>
 #include <algorithm>
 #include <functional>
@@ -293,9 +293,28 @@ __device__ __forceinline__ uint32_t hc_bucket_of(uint32_t src_off, uint32_t src_
 
 // The CPU expands the few pieces that would keep one core of the GPU busy for long, with the same functions. These
 // are the ones that HIP has only for the GPU.
+#if defined(__HIP_PLATFORM_NVIDIA__)
+// nvcc can't tell apart two functions of which one is for the CPU, so each is one function with both in it.
+#ifdef __HIP_DEVICE_COMPILE__
+#define PP_GPU_OR_CPU(gpu, cpu) return gpu
+#else
+#define PP_GPU_OR_CPU(gpu, cpu) return cpu
+#endif
+// A plain load, as on AMD: some of the pointers are to shared memory, which __ldg() of CUDA can't read.
+template <typename T> __host__ __device__ __forceinline__ T pp_ldg(const T* p) { return *p; }
+__host__ __device__ __forceinline__ int pp_popcll(unsigned long long v) { PP_GPU_OR_CPU(__popcll(v), __builtin_popcountll(v)); }
+__host__ __device__ __forceinline__ uint32_t pp_funnelshift_r(uint32_t lo, uint32_t hi, uint32_t n) {
+    PP_GPU_OR_CPU(__funnelshift_r(lo, hi, n), (uint32_t)(((uint64_t)hi << 32 | lo) >> (n & 31u)));
+}
+#undef PP_GPU_OR_CPU
+#define __ldg pp_ldg
+#define __popcll pp_popcll
+#define __funnelshift_r pp_funnelshift_r
+#else
 template <typename T> __host__ __forceinline__ T __ldg(const T* p) { return *p; }
 __host__ __forceinline__ int __popcll(unsigned long long v) { return __builtin_popcountll(v); }
 __host__ __forceinline__ uint32_t __funnelshift_r(uint32_t lo, uint32_t hi, uint32_t n) { return (uint32_t)(((uint64_t)hi << 32 | lo) >> (n & 31u)); }
+#endif
 
 struct PpDepLog {
     uint64_t hash[PP_MAX_CACHE_DEPS];
@@ -888,7 +907,7 @@ __host__ __device__ __forceinline__ uint32_t pp_remove_paint(char* buf, uint32_t
 
 // 256-byte character class LUT in constant cache (1-cycle L1C hit vs 15 serial branches!)
 // 0=PASS (emit verbatim), 1=IDENT_START (a-zA-Z_$), 2=DIGIT (0-9), 3=SPECIAL (\0,PP_PAINT,\n,\\,/,\",')
-static constexpr uint8_t PP_CC[256] = {
+SHARED_TABLE(uint8_t, PP_CC, 256,
     3,3,0,0,0,0,0,0, 0,0,3,0,0,0,0,0, // 0x00..0x0F (\0=3, PP_PAINT=3, \n=3)
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x10..0x1F
     0,0,3,0,1,0,0,3, 0,0,0,0,0,0,0,3, // 0x20..0x2F ("=3, $=1, '=3, /=3)
@@ -900,11 +919,14 @@ static constexpr uint8_t PP_CC[256] = {
     1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
     1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
     1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-};
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1
+)
+#if defined(__HIP_PLATFORM_NVIDIA__) && defined(__HIP_DEVICE_COMPILE__)
+#define PP_CC PP_CC_GPU
+#endif
 
 // 256-byte LUT for pp_collect_func_args: 0=plain char (skip in tight loop), 1=special (\n, ", ', (, ), ,, /, \)
-static constexpr uint8_t PP_ARG_CC[256] = {
+SHARED_TABLE(uint8_t, PP_ARG_CC, 256,
     0,0,0,0,0,0,0,0, 0,0,1,0,0,0,0,0, // 0x00..0x0F (\n=1)
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x10..0x1F
     0,0,1,0,0,0,0,1, 1,1,0,0,1,0,0,1, // 0x20..0x2F ("=1, '=1, (=1, )=1, ,=1, /=1)
@@ -916,8 +938,11 @@ static constexpr uint8_t PP_ARG_CC[256] = {
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,
-};
+    0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0
+)
+#if defined(__HIP_PLATFORM_NVIDIA__) && defined(__HIP_DEVICE_COMPILE__)
+#define PP_ARG_CC PP_ARG_CC_GPU
+#endif
 
 // Cross-frame per-worker 64-entry hideset-independent call memoization cache for Pass 2 stragglers
 // (works BOTH in root_out_buf AND inside sub_buf via 16KB per-worker text pool -> collapses mm/debug.c gfpflag_names,
@@ -1456,7 +1481,7 @@ __host__ __device__ __forceinline__ int32_t* pp_copy_hideset(PpExpCtx& ctx, cons
 }
 
 // 256-byte LUT for ITF_SUBST when has_hash==true: 0=safe batch copy (punctuation), 1=ident, 2=digit, 3=ws/quote/#
-static constexpr uint8_t PP_CC_SUB[256] = {
+SHARED_TABLE(uint8_t, PP_CC_SUB, 256,
     0,0,0,0,0,0,0,0, 0,3,3,0,0,3,0,0, // 0x00..0x0F (\t,\n,\r=3)
     0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, // 0x10..0x1F
     3,0,3,3,1,0,0,3, 0,0,0,0,0,0,0,0, // 0x20..0x2F (' '=3, "=3, #=3, $=1, '=3)
@@ -1468,8 +1493,11 @@ static constexpr uint8_t PP_CC_SUB[256] = {
     1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
     1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
     1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,
-};
+    1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1
+)
+#if defined(__HIP_PLATFORM_NVIDIA__) && defined(__HIP_DEVICE_COMPILE__)
+#define PP_CC_SUB PP_CC_SUB_GPU
+#endif
 
 __host__ __device__ __noinline__ void pp_out_puts_ni(PpOutBuf& out, const char* s, uint32_t n) {
     out.puts(s, n);
@@ -4909,7 +4937,7 @@ __global__ void k_vfs_dfa_reduce(
     uint32_t* __restrict__ chunk_nl,
     uint32_t num_chunks)
 {
-    __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
+    alignas(16) __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
     uint32_t block_byte0 = (blockIdx.x * 64u) * VFS_DFA_CHUNK;
     uint32_t rem = (block_byte0 < n) ? (n - block_byte0) : 0u;
     if (rem > 16384u) rem = 16384u;
@@ -5046,7 +5074,7 @@ __global__ void k_vfs_dir_count(
     uint8_t* __restrict__ chunk_st_out,
     uint32_t num_chunks)
 {
-    __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
+    alignas(16) __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
     uint32_t block_byte0 = (blockIdx.x * 64u) * VFS_DFA_CHUNK;
     uint32_t rem = (block_byte0 < n) ? (n - block_byte0) : 0u;
     if (rem > 16384u) rem = 16384u;

@@ -1,5 +1,5 @@
 #include "gpu_linker_prims.hpp"
-#include <hipcub/hipcub.hpp>
+#include "gpu_cub.hpp"
 
 struct V8Sum {
     __host__ __device__ V8 operator()(const V8& a, const V8& b) const { V8 r; for (int i = 0; i < 8; i++) r.v[i] = a.v[i] + b.v[i]; return r; }

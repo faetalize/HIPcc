@@ -1385,8 +1385,14 @@ __device__ __forceinline__ bool fx_flow_of(FxShared& s, uint32_t n) {
     return fx_changed(s.decided);
 }
 
-// The 16: waves of a core, which only leaves 64 registers for each. Then as many groups as possible fit on the GPU at once.
-__global__ __launch_bounds__(FX_LANES, 16) void k_ir_flat(FxArgs a)
+// Leaves 64 registers for each lane, so that as many groups as possible fit on the GPU at once. The number is how many waves
+// (AMD) or groups (NVIDIA) a core has to hold.
+#if defined(__HIP_PLATFORM_NVIDIA__)
+#define FX_PER_CORE 4
+#else
+#define FX_PER_CORE 16
+#endif
+__global__ __launch_bounds__(FX_LANES, FX_PER_CORE) void k_ir_flat(FxArgs a)
 {
     FxShared& s = fx_shared();
     const uint32_t t = threadIdx.x;
@@ -1420,7 +1426,7 @@ __global__ __launch_bounds__(FX_LANES, 16) void k_ir_flat(FxArgs a)
         bool held = all_heap;
         uint8_t* const room = a.d_rooms + (size_t)blockIdx.x * FX_ROOM;
         // In one piece with what is needed after the copies: who waits for memory never has any. Copies stop at INLINE_MAX_CALLER.
-        if (first) s.first = all_heap ? fx_alloc(a.h, a.d_heap, first_bytes + fx_bytes(std::max(total, INLINE_MAX_CALLER), num), s.begun) : room;
+        if (first) s.first = all_heap ? fx_alloc(a.h, a.d_heap, first_bytes + fx_bytes(std::max(total, +INLINE_MAX_CALLER), num), s.begun) : room;
         __syncthreads();
         auto leave_out = [&]() { // no memory: these functions stay as they are
             for (uint32_t p = t; p < num; p += FX_LANES) { IrInfo& info = a.d_info[s.funcs[p].job]; info.fits = 0u; __threadfence(); *(volatile uint32_t*)&info.done = 1u; }

@@ -9,14 +9,27 @@ MISCOMPILE_FIX ?= -Xoffload-linker -mllvm=-disable-lsr
 # /usr/include/hip (e.g. libamdhip64-dev) would win over $(ROCM_PATH)/include.
 # Put the headers of the selected ROCm install first.
 FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-value -isystem $(ROCM_PATH)/include $(MISCOMPILE_FIX)
+PER_THREAD_STREAM := -fgpu-default-stream=per-thread
+
+# PLATFORM=nvidia builds for NVIDIA with nvcc. It needs CUDA, and of HIP only the headers. Some files take several minutes to compile.
+ifeq ($(PLATFORM),nvidia)
+HIPCC := nvcc
+GPU_ARCH := sm_$(subst .,,$(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1))
+FLAGS := -O2 -x cu -std=c++17 -Xcompiler -mavx2 -gpu-architecture $(GPU_ARCH) -w -isystem $(ROCM_PATH)/include -D__HIP_PLATFORM_NVIDIA__ --expt-relaxed-constexpr -static-global-template-stub=false
+PER_THREAD_STREAM := -default-stream per-thread
+endif
 
 # Each thread of the compiler has its own stream, so that two batches can run at once: see `overlap` in main.hip.
 COMPILER_OBJS := build/frontend.o build/backend.o build/backend_parse_c99.o build/backend_parse_kernel.o build/backend_optimize.o build/main.o
-$(COMPILER_OBJS): STREAMS := -fgpu-default-stream=per-thread
+$(COMPILER_OBJS): STREAMS := $(PER_THREAD_STREAM)
 
 LINKER_OBJS := build/gpu_linker.o build/gpu_linker_prims.o
 OBJS := $(COMPILER_OBJS) $(LINKER_OBJS)
+ifeq ($(PLATFORM),nvidia)
+LINK = $(HIPCC) -gpu-architecture $(GPU_ARCH) $(filter %.o,$^) -o $@
+else
 LINK = $(HIPCC) --offload-arch=$(GPU_ARCH) $(filter %.o,$^) -o $@ && { python3 scripts/check_smem.py $@ || { mv $@ $@.miscompiled; exit 1; }; }
+endif
 
 all: build/hip-cc build/hip-cc-client build/hip-ld
 
@@ -25,7 +38,7 @@ build:
 
 # clang 22 (ROCm 7.2) miscompiles HIPcc. At -O1, some values are saved to the stack in only one branch and read back after it,
 # so programs are compiled wrongly (#39). At -O2, the GPU hung. ALLOW_CLANG_22=1 builds with it anyway.
-CHECK_CLANG = @[ -n "$(ALLOW_CLANG_22)" ] || ! $(HIPCC) --version | grep -q 'clang version 22\.' || \
+CHECK_CLANG = @[ -n "$(ALLOW_CLANG_22)$(filter nvidia,$(PLATFORM))" ] || ! $(HIPCC) --version | grep -q 'clang version 22\.' || \
 	{ echo "clang 22 (ROCm 7.2) miscompiles HIPcc. Please update ROCm: 10.2 works."; exit 1; }
 
 # -MMD writes the headers of each file to build/*.d, which are read below.

@@ -154,7 +154,7 @@ __device__ __forceinline__ bool fork_maybe_declaration(
     }
 }
 
-__device__ bool fork_skip_statement(
+inline __device__ bool fork_skip_statement(
     const uint8_t* __restrict__ kinds,
     const uint32_t* __restrict__ match,
     uint32_t& p, uint32_t be, int depth)

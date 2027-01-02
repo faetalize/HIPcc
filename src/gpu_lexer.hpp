@@ -1,7 +1,7 @@
 #pragma once
 #include "common.hpp"
 #include "num_parse.hpp"
-#include <hipcub/hipcub.hpp>
+#include "gpu_cub.hpp"
 
 // ============================================================
 // Data-Parallel 9-State Lexical DFA Monoid Prefix Scan
@@ -26,7 +26,7 @@ __device__ __forceinline__ bool lex_is_xdigit(unsigned char c) { return ((uint32
 
 // Step 1: Bank-conflict-free SMEM-buffered 32B DFA transition reduction (4B word unpack -> 4x fewer SMEM loads!)
 __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans, uint32_t num_chunks) {
-    __shared__ uint32_t s_src4[LEX_BLOCK * LEX_PAD_W];
+    alignas(16) __shared__ uint32_t s_src4[LEX_BLOCK * LEX_PAD_W];
 
     uint32_t block_base = blockIdx.x * (LEX_CHUNK * LEX_BLOCK);
     uint32_t block_end  = block_base + (LEX_CHUNK * LEX_BLOCK);

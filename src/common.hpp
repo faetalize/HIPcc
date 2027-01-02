@@ -50,7 +50,14 @@ static constexpr uint32_t GPU_STACK_BYTES  = 49152u;
 static constexpr uint32_t GPU_STACK_MARGIN = 12288u; // enough for any chain of calls between two checks
 
 __device__ __forceinline__ bool gpu_stack_low(uint32_t stack_bytes) {
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__HIP_PLATFORM_NVIDIA__)
+    // The stack grows down to the start of local memory, so the local address is what is left.
+    (void)stack_bytes;
+    volatile char here;
+    uint64_t left;
+    asm("cvta.to.local.u64 %0, %1;" : "=l"(left) : "l"(&here));
+    return left < GPU_STACK_MARGIN;
+#elif defined(__HIP_DEVICE_COMPILE__)
     // Private memory starts at offset 0 and the stack grows up, so the low half of a
     // local's address is the number of bytes in use.
     volatile char here;
