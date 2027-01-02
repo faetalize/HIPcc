@@ -1403,6 +1403,8 @@ __global__ __launch_bounds__(FX_LANES, FX_PER_CORE) void k_ir_flat(FxArgs a)
     while (true) {
         if (first) {
             const uint32_t bundle = atomicAdd(a.d_next, 1u);
+            s.begun = wall_clock64(); // FX_PATIENCE is for one bundle, not for all that a block takes
+            s.stop = 0u;
             s.num = 0u;
             if (bundle < a.num_bundles) { const FxBundle b = a.d_bundles[bundle]; s.order = b.first; s.num = b.num; s.total = b.ops; }
             s.changed = s.full = s.entered = s.count = s.uses = s.any = s.more = s.decided = s.n = s.num_calls = s.num_fresh = s.blocks = 0u; s.table = 1u; s.first = s.rest = nullptr;

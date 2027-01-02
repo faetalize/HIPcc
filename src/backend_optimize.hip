@@ -73,7 +73,16 @@ bool ir_optimize_flat(const FlatOptimize& o) {
     std::stable_sort(by.begin(), by.end(), [&](uint32_t a, uint32_t b) { return last[a] > last[b]; });
     { std::vector<FxBundle> in(bundles.size()); for (size_t b = 0; b < by.size(); b++) in[b] = bundles[by[b]]; bundles.swap(in); }
     { std::vector<uint32_t> jobs(F); for (uint32_t k = 0; k < F; k++) jobs[k] = order[sorted[k]]; HIP_CHECK(hipMemcpy(o.d_order, jobs.data(), F * 4u, hipMemcpyHostToDevice)); }
-    const uint32_t groups = std::min<uint32_t>((uint32_t)bundles.size(), o.groups);
+    // A block waits for the bundles that hold the functions it copies, and sets done only when a block runs them. Blocks beyond what fits at once wait
+    // for a running one to end, so a grid larger than the GPU holds can wait on itself until FX_PATIENCE. On a small GPU o.groups is larger than that.
+    static const uint32_t resident = [] {
+        int occ = 0;
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_ir_flat, FX_LANES, 0) != hipSuccess || occ <= 0) return 0u;
+        return (uint32_t)occ * (uint32_t)gpu_dev_info().sm_count;
+    }();
+    uint32_t gmax = o.groups;
+    if (resident && gmax > resident) gmax = resident;
+    const uint32_t groups = std::min<uint32_t>((uint32_t)bundles.size(), gmax);
     // Behind a room for each group is a heap for the bundles that need more. It has to hold the largest one.
     const size_t rooms = (size_t)groups * FX_ROOM, heap = std::max<size_t>(FX_HEAP, fx_first_bytes(longest) + fx_bytes(std::max(longest, INLINE_MAX_CALLER), FX_BUNDLE_FUNCS) + 8192u);
     uint8_t* d_scratch = o.scratch(rooms + heap);
